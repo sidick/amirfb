@@ -1,0 +1,212 @@
+# AmiRFB implementation plan
+
+**Basis:** `docs/proposal.md` (P96 Network Display Driver proposal, 2026-07).
+**This document:** how we actually build it in this repo, with the concrete
+assets, toolchain, and test infrastructure inherited from sibling projects.
+
+## 1. What we are building, and where it sits
+
+A Picasso96 **card driver** (`amirfb.card`) plus support pieces. Unlike
+`~/src/p96-experiment` — which reimplements the *engine* side (rtg.library /
+Picasso96API.library) — AmiRFB sits on the **driver side** of the BoardInfo
+ABI, underneath a stock Picasso96 installation (free 2.1b-era release as
+baseline). The two projects are complementary: AmiRFB runs under real/free
+P96 today, and later under the p96-experiment engine as a second test
+configuration, since both speak the same byte-exact BoardInfo contract.
+
+Deliverables (from the proposal, unchanged in scope):
+
+1. `amirfb.card` — virtual board: shadow framebuffer in fast RAM, dirty-op
+   capture via the accelerated entry points.
+2. RFB server task — RFC 6143 (RFB 3.8, 3.3/3.7 fallback) over
+   bsdsocket.library; encodings Raw, CopyRect, RRE, Hextile, ZRLE(emulated
+   profile); pseudo-encodings Cursor, DesktopSize, LastRect.
+3. Input injection — RFB KeyEvent/PointerEvent → input.device, with the
+   three-layer keyboard scheme (MapANSI inversion + fixed non-printable
+   table + user remap with key/sequence/action targets).
+4. Monitor driver + icon (ToolTypes: MAXMEM, MAXDEPTH, profile), prefs
+   editor (Phase 4), Docker/noVNC reference image, Aminet packaging.
+
+## 2. Assets reused from sibling repos
+
+| Asset | Source | Use |
+|---|---|---|
+| `include/p96sdk/` (boardinfo.h/.i, settings.h/.i, libraries/Picasso96.h/.i, chip proto/clib/inline headers, macros.i, lvo_p96.i) | **Official P96 card dev SDK** (P96CardDevelop + P96Develop 3.6.0, CC-BY 4.0), extracted in `~/src/p96-experiment/p96-archives/` | Our ABI contract — verbatim official headers, GCC-compatible as shipped. p96-experiment's clean-room `boardinfo.h` (DWARF-verified sizeof==2442) remains available as a cross-check. |
+| `docs/reference-boardinfo-abi.md`, `docs/reference-rtg-gotchas.md` | p96-experiment | Copied reference docs — read before touching card init. |
+| `tools/amigacc` | p96-experiment | Docker cross-compile wrapper (`stefanreinauer/amiga-gcc`, bebbo GCC 6.5). Copied. |
+| `PiccoloSD64.card.asm` + card SDK headers | `~/src/p96-experiment/p96-archives/P96CardDevelop/` | Reference card driver — the canonical answer for entry-point semantics. Referenced, not copied. |
+| `examples/p96boot.c`, `rtg_board.c` | p96-experiment | How the engine loads a card (FindCard/InitCard call order) — our init sequence must satisfy it. |
+| Makefile shape: host `CC` + `M68K_CC`, Docker targets, lha packaging | amiauth | Replicated here. |
+| `src/core` (portable) vs `src/amiga` (OS-only) split | amiauth | Here: `src/rfb` (portable, host-tested) vs `src/card` + `src/amiga`. |
+| ENV:/ENVARC: prefs pattern (`GetVar`/`SetVar`) | `~/src/amiauth/src/amiga/prefs.c` | For prefs editor + MAXMEM env mirror (Phase 3/4). |
+| bsdsocket usage pattern | `~/src/amiauth/src/amiga/sntp.c` | Library-open discipline, hostname handling. |
+| `tools/mkicons.py`, `tools/docs2guide.py` | amiauth | Icons + AmigaGuide at packaging time (Phase 4). |
+| Golden-test discipline (scripted input, byte-exact expected output, deterministic runs) | os-replacement-wip `tools/golden.py`/`rig.py` | Methodology only — the rig itself is Copperline-based and unusable here (see below). |
+| VERTAG version-string convention | os-replacement-wip `src/c/common/vertag.h` | Adopted for all shipped binaries. |
+| Stack/gotcha notes (`spec/dos-library-gotchas.md`) | os-replacement-wip | Background reading; 4KB shell stack discipline applies to our CLI tools. |
+
+## 3. Toolchain and build
+
+- **Cross-compiler:** bebbo amiga-gcc via Docker (`tools/amigacc`), same image
+  as both sibling repos. Target `-mcpu=68020 -noixemul`. **Never**
+  `-malign-int` — it breaks BoardInfo layout (2-byte m68k alignment is
+  load-bearing; see reference-rtg-gotchas.md).
+- **Host compiler:** any C99 `cc` for the portable RFB core and unit tests.
+  Everything in `src/rfb/` compiles on host and m68k; fixed-width types come
+  from `src/rfb/rfb_types.h`, big-endian wire helpers are explicit (the m68k
+  is big-endian; the host usually isn't — tests catch byte-order bugs).
+- `make test` — host unit tests, no emulator, no Docker.
+- `make card` — m68k objects via local `m68k-amigaos-gcc` if on PATH.
+- `make card-docker` — same via `tools/amigacc` (no local toolchain needed).
+
+## 4. Test strategy
+
+**Emulator: amiberry only.** Copperline has no network support yet, and this
+project is nothing *but* networking, so the os-replacement-wip Copperline rig
+does not transfer. amiberry provides bsdsocket.library emulation (guest
+sockets map to host sockets), which is exactly the path the driver uses — a
+guest RFB listener is reachable from the host with zero network setup.
+
+Layers, cheapest first:
+
+1. **Host unit tests** (`tests/host/`): RFB message serialisation, pixel
+   format negotiation/conversion, encoders (Raw/RRE/Hextile/CopyRect
+   synthesis), dirty-rectangle queue logic, keysym tables. This is where the
+   bulk of the protocol correctness lives, and it needs no Amiga at all.
+2. **Loopback protocol tests**: run the portable server core on the host
+   behind a socket shim, connect with a Python RFB client
+   (`vncdotool`/hand-rolled), assert handshake/encoding behaviour against
+   RFC 6143. Catches interop issues before m68k enters the picture.
+3. **amiberry integration** (`tests/emulator/`): boot an OS 3.x + free-P96 +
+   TCP-stack hard-file with `amirfb.card` installed, connect a host-side RFB
+   client, screenshot-compare. Interactive development uses the amiberry MCP
+   tooling available in Claude sessions (launch, IPC, screenshots, memory
+   inspection, log tailing); CI uses a scripted harness. The amiauth repo has
+   a docker-compose amiberry harness (`~/src/amiauth/tests/gui/`) to adapt.
+4. **Client matrix** (Phase 4): noVNC, TigerVNC, RealVNC Viewer, macOS Screen
+   Sharing; free P96 and iComp P96 as distinct configurations; real hardware
+   last.
+
+A useful inversion from the proposal: because the driver *is* an RFB server,
+the test API is the product. Once Phase 1 works, every later phase is testable
+with the same Python client harness.
+
+## 5. Repository layout
+
+```
+amirfb/
+├── Makefile
+├── CLAUDE.md                  # project conventions for Claude sessions
+├── NOTICE                     # CC-BY attribution for P96 SDK-derived headers
+├── docs/
+│   ├── proposal.md            # the source proposal (design authority)
+│   ├── implementation-plan.md # this file
+│   ├── reference-boardinfo-abi.md   # from p96-experiment
+│   └── reference-rtg-gotchas.md     # from p96-experiment
+├── include/
+│   └── p96sdk/                # official P96 SDK headers (CC-BY 4.0, verbatim)
+│       ├── boardinfo.h/.i     # BoardInfo ABI + card/chip entry points
+│       ├── settings.h/.i
+│       ├── libraries/Picasso96.h/.i
+│       ├── proto|clib|inline/…# Picasso96_chip call interfaces
+│       └── macros.i, lvo_p96.i
+├── src/
+│   ├── rfb/                   # portable RFB core — compiles host + m68k
+│   │   ├── rfb_types.h        # fixed-width types, BE wire helpers
+│   │   ├── rfb_proto.h        # RFC 6143 constants + wire structs
+│   │   ├── rfb_pixfmt.c/h     # PixelFormat construction / conversion
+│   │   └── rfb_encode.c/h     # encoders (Raw now; RRE/Hextile/CopyRect next)
+│   ├── card/                  # amirfb.card — m68k only
+│   │   └── amirfb_card.c      # FindCard/InitCard + BoardInfo fn table (skeleton)
+│   └── amiga/                 # server task, input injection, prefs — m68k only
+│       └── (Phase 1+)
+├── tests/
+│   ├── host/test_rfb.c        # host unit tests
+│   └── emulator/README.md     # amiberry harness plan
+└── tools/
+    └── amigacc                # Docker cross-compile wrapper
+```
+
+## 6. Phases → concrete milestones
+
+Estimates from the proposal (total ~200–300h to 1.0).
+
+### Phase 1 — visible Workbench over VNC (40–60h)
+
+Goal: fixed 800×600×16 mode, shadow FB, Raw-encoding server, amiberry-hosted,
+one VNC client shows Workbench. No acceleration mapping, no input.
+
+1. **P1.1 Portable RFB core**: handshake (3.8 + 3.3/3.7 fallback), security
+   None, ServerInit, FramebufferUpdateRequest → full-frame Raw update.
+   Host-tested against a Python client on loopback. *(host-only; no Amiga
+   risk; do first)*
+2. **P1.2 Card skeleton that P96 accepts**: `amirfb.card` exporting
+   FindCard/InitCard; fast-RAM arena registered as board memory; one
+   ModeInfo; SetSwitch/SetDacMode/etc. as no-ops sufficient for the free
+   rtg.library to bring up a screen. Reference: PiccoloSD64.card.asm +
+   reference-boardinfo-abi.md. **This is the schedule risk; timebox and
+   probe early.** Validation: `p96-experiment`'s cardprobe/monprobe tools
+   run against our card.
+3. **P1.3 Server task on Amiga**: bsdsocket listener + the P1.1 core +
+   periodic full-frame push from the shadow FB. Monitor-driver icon to load
+   at boot (pattern: `p96boot.c`).
+4. **P1.4 amiberry test config**: HDF with OS 3.2 + free P96 + stack;
+   scripted boot; screenshot check via Python RFB client.
+
+Exit criterion: `vncviewer amiga-host:5900` shows a live Workbench.
+
+### Phase 2 — acceleration mapping + input (50–75h)
+
+- Dirty-region queue between card hooks and server task (the locking is the
+  hard part — design doc before code).
+- FillRect→RRE, screen-to-screen blit→CopyRect synthesis; other accelerated
+  ops enqueue dirty rects encoded from shadow.
+- Input: PointerEvent → input.device mouse events; KeyEvent via the
+  three-layer scheme (automatic MapANSI layer + fixed non-printable table;
+  user remap table format defined but editor deferred).
+- Exit: daily-usable remote Workbench (~100h cumulative mark).
+
+### Phase 3 — completeness (40–60h)
+
+Independent chunks: Hextile; tile-hash scanning for LockBitMap'd bitmaps;
+8-bit CLUT + palette tracking; full mode list from MAXMEM/MAXDEPTH budget
+logic; DesktopSize on mode switch; VNC Authentication; Cursor pseudo-encoding;
+the two tuning profiles; ZRLE (emulated profile).
+
+### Phase 4 — hardening + release (70–120h)
+
+Prefs editor with capture mode (30–50h alone, to UI-style-guide standard —
+use the amiga-ui-style-guide skill and ReAction patterns from amiauth GUI);
+FakeNativeModes headless config; client matrix + iComp P96 gate enumeration;
+real-hardware profile tuning; Docker reference image with noVNC; icons
+(mkicons.py), AmigaGuide (docs2guide.py), lha packaging, Aminet release.
+
+### Later / companion (out of 1.0 scope)
+
+AHI audio forwarding (Phase 5, 40–60h); Electron/Tauri companion viewer
+(50–90h); MMU dirty-page tracking.
+
+## 7. Design decisions already made (from proposal — do not relitigate)
+
+- Free Picasso96 (rtg.library v40.x) is the baseline; iComp features by
+  runtime detection only; workarounds for free-release bugs unconditional.
+- RFC 6143 / RFB 3.8 with 3.3/3.7 fallback; no RealVNC 4.x/5.x, no ARD
+  auth, no KasmVNC. Security: None + VNC Auth; TLS via host-side tunnels.
+- Tight encoding deferred; Hextile is the tiled workhorse.
+- DesktopSize is mandatory; client resize requests declined.
+- Client-side cursor via Cursor pseudo-encoding (no softsprite pushing).
+- OS 3.0+, 68020+, 4MB fast min / 8MB rec.; amiberry for all emulator work.
+- Shadow FB embraced; LockBitMap handled by scoped tile-hashing, not MMU.
+
+## 8. Open questions / risks (tracked, not blocking scaffold)
+
+1. Free-P96 card-init undocumented corners (Phase 1 risk) — mitigate by
+   probing with p96-experiment tooling early; their plan/docs already map
+   much of the loader path.
+2. iComp-era feature gates to enumerate during Phase 1 with both SDKs.
+3. Name: "AmiRFB" is a working title; repo is `amirfb` — fine for now.
+4. License for this repo: not yet chosen (p96-experiment uses Apache-2.0 +
+   CC-BY notice for SDK-derived headers; the NOTICE here already covers the
+   headers). Decide before first public release.
+5. amiberry guest-listener specifics: confirm bsdsocket emulation exposes a
+   guest listening socket on the host loopback (expected; verify in P1.4).

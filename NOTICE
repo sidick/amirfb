@@ -1,0 +1,24 @@
+AmiRFB — P96 network display driver (VNC/RFB server)
+
+Copyright 2026 Simon Dick
+
+------------------------------------------------------------------------
+Attribution — Picasso96 developer SDK (CC-BY 4.0)
+------------------------------------------------------------------------
+
+The headers under include/p96sdk/ are reproduced verbatim from the
+published Picasso96 developer SDK:
+
+    P96Develop and P96CardDevelop (version 3.6.0)
+    Picasso96 (c) Jens Schoenfeld / Thomas Richter (iComp GmbH)
+    https://wiki.icomp.de/wiki/P96
+
+That SDK is distributed under the Creative Commons Attribution 4.0
+International licence (CC-BY 4.0):
+
+    https://creativecommons.org/licenses/by/4.0/
+
+This project is an independent driver written against that published
+interface and is not produced, endorsed by, or affiliated with iComp
+GmbH. No Picasso96 implementation source code or binaries are included
+or distributed here.

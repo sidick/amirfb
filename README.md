@@ -1,2 +1,30 @@
-# amirfb
-Amiga VNC Server
+# AmiRFB
+
+A Picasso96 virtual graphics card driver for classic AmigaOS that exposes the
+display as a VNC (RFB) server over TCP/IP. To the Amiga it is an ordinary RTG
+board; the "monitor" is any VNC client on any platform. Input events come back
+down the same connection — a complete remote desktop for headless machines,
+real or emulated.
+
+**Status:** planning / early scaffold. Nothing usable yet.
+
+- Design: [docs/proposal.md](docs/proposal.md)
+- Plan: [docs/implementation-plan.md](docs/implementation-plan.md)
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `src/rfb/` | Portable RFB (RFC 6143) core — builds and unit-tests on the host |
+| `src/card/` | `amirfb.card` P96 driver (m68k only) |
+| `src/amiga/` | Server task, input injection, prefs (m68k only) |
+| `include/p96sdk/` | Official Picasso96 card SDK headers (CC-BY 4.0 — see NOTICE) |
+| `tests/host/` | Host unit tests (`make test`) |
+| `tests/emulator/` | amiberry integration harness (planned) |
+
+## Building
+
+- `make test` — host unit tests; needs only a C99 compiler.
+- `make card` — m68k compile-check with bebbo amiga-gcc on PATH.
+- `make card-docker` — the same via Docker (`tools/amigacc`), no local
+  toolchain required.

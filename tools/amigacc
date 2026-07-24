@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Run the pinned amiga-gcc cross toolchain inside Docker, with the repo mounted
+# at /work. Gives reproducible builds independent of any host-local toolchain.
+#
+# Usage:
+#   tools/amigacc m68k-amigaos-gcc -O2 -o build/foo examples/foo.c
+#   tools/amigacc sfdc --help
+#   tools/amigacc bash          # interactive shell in the toolchain
+#
+# Override the image with AMIGA_GCC_IMAGE=... (pin to a digest for hard repro).
+set -euo pipefail
+
+IMAGE="${AMIGA_GCC_IMAGE:-stefanreinauer/amiga-gcc:latest}"
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# Image is linux/amd64; request it explicitly so behaviour is identical on
+# arm64 hosts (runs under emulation) and amd64 hosts.
+exec docker run --rm -i \
+  --platform linux/amd64 \
+  -v "$REPO:/work" -w /work \
+  "$IMAGE" "$@"

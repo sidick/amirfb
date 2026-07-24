@@ -1,0 +1,49 @@
+# AmiRFB — P96 network display driver (VNC/RFB server)
+#
+# Host targets need only a C99 cc. m68k targets use bebbo amiga-gcc,
+# either on PATH (make card) or via Docker (make card-docker).
+
+BUILD := build
+
+# --- Host toolchain (portable RFB core + unit tests) ---
+CC      ?= cc
+CFLAGS  ?= -std=c99 -O2 -Wall -Wextra
+
+# --- m68k cross toolchain ---
+# 68020 is the P96 floor. Never add -malign-int: the BoardInfo ABI
+# requires default 2-byte m68k struct alignment.
+M68K_CC     ?= m68k-amigaos-gcc
+M68K_CFLAGS ?= -std=c99 -O2 -Wall -mcpu=68020 -noixemul -Iinclude/p96sdk -Isrc/rfb
+
+RFB_SRCS  := src/rfb/rfb_pixfmt.c src/rfb/rfb_encode.c
+CARD_SRCS := src/card/amirfb_card.c
+
+DOCKER      ?= docker
+DOCKER_USER := --user "$(shell id -u):$(shell id -g)"
+AMIGA_GCC_IMAGE ?= stefanreinauer/amiga-gcc:latest
+
+.PHONY: all test card card-docker clean
+
+all: test
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+# --- Host unit tests: no emulator, no Docker ---
+test: | $(BUILD)
+	$(CC) $(CFLAGS) $(RFB_SRCS) tests/host/test_rfb.c -o $(BUILD)/test_rfb
+	$(BUILD)/test_rfb
+
+# --- m68k: compile-check the card skeleton and portable core ---
+# Objects only until the library wrapper (ROMTag + vectors) exists (P1.2).
+card: | $(BUILD)
+	$(M68K_CC) $(M68K_CFLAGS) -c $(CARD_SRCS) -o $(BUILD)/amirfb_card.o
+	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/rfb_pixfmt.c -o $(BUILD)/rfb_pixfmt.o
+	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/rfb_encode.c -o $(BUILD)/rfb_encode.o
+
+# --- Same, via the pinned Docker toolchain (no local install needed) ---
+card-docker:
+	tools/amigacc make card
+
+clean:
+	rm -rf $(BUILD)
