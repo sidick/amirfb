@@ -15,7 +15,7 @@ CFLAGS  ?= -std=c99 -O2 -Wall -Wextra
 M68K_CC     ?= m68k-amigaos-gcc
 M68K_CFLAGS ?= -std=c99 -O2 -Wall -mcpu=68020 -noixemul -Iinclude/p96sdk -Isrc/rfb
 
-RFB_SRCS  := src/rfb/rfb_pixfmt.c src/rfb/rfb_encode.c
+RFB_SRCS  := src/rfb/rfb_pixfmt.c src/rfb/rfb_encode.c src/rfb/rfb_session.c
 CARD_SRCS := src/card/amirfb_card.c
 
 DOCKER      ?= docker
@@ -29,10 +29,14 @@ all: test
 $(BUILD):
 	mkdir -p $(BUILD)
 
-# --- Host unit tests: no emulator, no Docker ---
+# --- Host unit tests + loopback interop test: no emulator, no Docker ---
 test: | $(BUILD)
 	$(CC) $(CFLAGS) $(RFB_SRCS) tests/host/test_rfb.c -o $(BUILD)/test_rfb
+	$(CC) $(CFLAGS) $(RFB_SRCS) tests/host/test_session.c -o $(BUILD)/test_session
+	$(CC) $(CFLAGS) $(RFB_SRCS) tests/host/loopback_server.c -o $(BUILD)/loopback_server
 	$(BUILD)/test_rfb
+	$(BUILD)/test_session
+	python3 tests/host/loopback_test.py $(BUILD)/loopback_server
 
 # --- m68k: compile-check the card skeleton and portable core ---
 # Objects only until the library wrapper (ROMTag + vectors) exists (P1.2).
@@ -40,6 +44,7 @@ card: | $(BUILD)
 	$(M68K_CC) $(M68K_CFLAGS) -c $(CARD_SRCS) -o $(BUILD)/amirfb_card.o
 	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/rfb_pixfmt.c -o $(BUILD)/rfb_pixfmt.o
 	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/rfb_encode.c -o $(BUILD)/rfb_encode.o
+	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/rfb_session.c -o $(BUILD)/rfb_session.o
 
 # --- Same, via the pinned Docker toolchain (no local install needed) ---
 card-docker:

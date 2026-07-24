@@ -1,0 +1,326 @@
+/*
+ * Host unit tests for the RFB session state machine: all three protocol
+ * versions, event delivery, and byte-at-a-time (dribble) feeding.
+ */
+#include <stdio.h>
+#include <string.h>
+
+#include "../../src/rfb/rfb_proto.h"
+#include "../../src/rfb/rfb_session.h"
+
+static int failures;
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        failures++; \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+    } \
+} while (0)
+
+/* Sink capturing session output and events. */
+static struct {
+    uint8_t out[4096];
+    size_t outlen;
+    int updates, keys, pointers, pixfmts, encsets;
+    uint16_t last_x, last_y, last_w, last_h;
+    int last_incremental;
+    uint32_t last_keysym;
+    int last_down;
+    size_t last_nenc;
+    int32_t last_encs[RFB_SESSION_MAX_ENCODINGS];
+} sink;
+
+static int sink_write(void *ctx, const uint8_t *buf, size_t len)
+{
+    (void)ctx;
+    if (sink.outlen + len > sizeof(sink.out))
+        return -1;
+    memcpy(sink.out + sink.outlen, buf, len);
+    sink.outlen += len;
+    return 0;
+}
+
+static void sink_update(void *ctx, int inc, uint16_t x, uint16_t y,
+                        uint16_t w, uint16_t h)
+{
+    (void)ctx;
+    sink.updates++;
+    sink.last_incremental = inc;
+    sink.last_x = x; sink.last_y = y; sink.last_w = w; sink.last_h = h;
+}
+
+static void sink_key(void *ctx, int down, uint32_t keysym)
+{
+    (void)ctx;
+    sink.keys++;
+    sink.last_down = down;
+    sink.last_keysym = keysym;
+}
+
+static void sink_pointer(void *ctx, uint8_t buttons, uint16_t x, uint16_t y)
+{
+    (void)ctx;
+    sink.pointers++;
+    sink.last_x = x; sink.last_y = y;
+    sink.last_down = buttons;
+}
+
+static void sink_pixfmt(void *ctx, const rfb_pixfmt *pf)
+{
+    (void)ctx; (void)pf;
+    sink.pixfmts++;
+}
+
+static void sink_encodings(void *ctx, const int32_t *encs, size_t n)
+{
+    (void)ctx;
+    sink.encsets++;
+    sink.last_nenc = n;
+    memcpy(sink.last_encs, encs, n * sizeof(*encs));
+}
+
+static const rfb_session_ops OPS = {
+    sink_write, sink_update, sink_key, sink_pointer,
+    sink_pixfmt, sink_encodings
+};
+
+static void cfg_800x600(rfb_session_cfg *cfg)
+{
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->width = 800;
+    cfg->height = 600;
+    rfb_pixfmt_r5g6b5(&cfg->pixfmt);
+    cfg->name = "AmiRFB";
+    cfg->name_len = 6;
+}
+
+static void reset_sink(void)
+{
+    memset(&sink, 0, sizeof(sink));
+}
+
+/* Feed data either whole or one byte at a time. */
+static int feed(rfb_session *s, const void *data, size_t len, int dribble)
+{
+    const uint8_t *p = data;
+    size_t i;
+    if (!dribble)
+        return rfb_session_input(s, p, len);
+    for (i = 0; i < len; i++)
+        if (rfb_session_input(s, p + i, 1) < 0)
+            return -1;
+    return 0;
+}
+
+static void test_handshake_38(int dribble)
+{
+    rfb_session s;
+    rfb_session_cfg cfg;
+    uint8_t msg[20];
+
+    reset_sink();
+    cfg_800x600(&cfg);
+    CHECK(rfb_session_start(&s, &cfg, &OPS, NULL) == 0);
+    CHECK(sink.outlen == 12);
+    CHECK(memcmp(sink.out, RFB_VERSION_STRING_3_8, 12) == 0);
+
+    sink.outlen = 0;
+    CHECK(feed(&s, "RFB 003.008\n", 12, dribble) == 0);
+    CHECK(s.version == RFB_VER_3_8);
+    CHECK(sink.outlen == 2);                        /* security list */
+    CHECK(sink.out[0] == 1 && sink.out[1] == RFB_SEC_NONE);
+
+    sink.outlen = 0;
+    msg[0] = RFB_SEC_NONE;
+    CHECK(feed(&s, msg, 1, dribble) == 0);
+    CHECK(sink.outlen == 4);                        /* SecurityResult OK */
+    CHECK(rfb_get_u32(sink.out) == RFB_SEC_RESULT_OK);
+
+    sink.outlen = 0;
+    msg[0] = 1;                                     /* ClientInit: shared */
+    CHECK(feed(&s, msg, 1, dribble) == 0);
+    CHECK(s.shared == 1);
+    CHECK(rfb_session_established(&s));
+    CHECK(sink.outlen == RFB_SERVER_INIT_FIXED_LEN + 6);
+    CHECK(rfb_get_u16(sink.out) == 800);
+    CHECK(rfb_get_u16(sink.out + 2) == 600);
+    CHECK(memcmp(sink.out + RFB_SERVER_INIT_FIXED_LEN, "AmiRFB", 6) == 0);
+
+    /* FramebufferUpdateRequest */
+    reset_sink();
+    msg[0] = RFB_MSG_FRAMEBUFFER_UPDATE_REQUEST;
+    msg[1] = 0;
+    rfb_put_u16(msg + 2, 10); rfb_put_u16(msg + 4, 20);
+    rfb_put_u16(msg + 6, 640); rfb_put_u16(msg + 8, 480);
+    CHECK(feed(&s, msg, 10, dribble) == 0);
+    CHECK(sink.updates == 1 && !sink.last_incremental);
+    CHECK(sink.last_x == 10 && sink.last_y == 20);
+    CHECK(sink.last_w == 640 && sink.last_h == 480);
+
+    /* KeyEvent down for 'A' */
+    msg[0] = RFB_MSG_KEY_EVENT;
+    msg[1] = 1;
+    rfb_put_u16(msg + 2, 0);
+    rfb_put_u32(msg + 4, 0x41);
+    CHECK(feed(&s, msg, 8, dribble) == 0);
+    CHECK(sink.keys == 1 && sink.last_down == 1 && sink.last_keysym == 0x41);
+
+    /* PointerEvent */
+    msg[0] = RFB_MSG_POINTER_EVENT;
+    msg[1] = 0x01;
+    rfb_put_u16(msg + 2, 100); rfb_put_u16(msg + 4, 200);
+    CHECK(feed(&s, msg, 6, dribble) == 0);
+    CHECK(sink.pointers == 1 && sink.last_x == 100 && sink.last_y == 200);
+
+    /* SetEncodings: Raw, Hextile, Cursor pseudo */
+    msg[0] = RFB_MSG_SET_ENCODINGS;
+    msg[1] = 0;
+    rfb_put_u16(msg + 2, 3);
+    rfb_put_s32(msg + 4, RFB_ENC_RAW);
+    rfb_put_s32(msg + 8, RFB_ENC_HEXTILE);
+    rfb_put_s32(msg + 12, RFB_ENC_PSEUDO_CURSOR);
+    CHECK(feed(&s, msg, 16, dribble) == 0);
+    CHECK(sink.encsets == 1 && sink.last_nenc == 3);
+    CHECK(sink.last_encs[2] == RFB_ENC_PSEUDO_CURSOR);
+    CHECK(s.num_encodings == 3);
+
+    /* SetPixelFormat to 32-bit */
+    {
+        rfb_pixfmt pf32;
+        rfb_pixfmt_a8r8g8b8(&pf32);
+        msg[0] = RFB_MSG_SET_PIXEL_FORMAT;
+        msg[1] = msg[2] = msg[3] = 0;
+        rfb_pixfmt_write(&pf32, msg + 4);
+        CHECK(feed(&s, msg, 20, dribble) == 0);
+        CHECK(sink.pixfmts == 1);
+        CHECK(s.client_pixfmt.bits_per_pixel == 32);
+    }
+
+    /* ClientCutText payload is skipped, and the next message still parses */
+    {
+        uint8_t cut[8 + 5 + 6];
+        cut[0] = RFB_MSG_CLIENT_CUT_TEXT;
+        cut[1] = cut[2] = cut[3] = 0;
+        rfb_put_u32(cut + 4, 5);
+        memcpy(cut + 8, "hello", 5);
+        cut[13] = RFB_MSG_POINTER_EVENT;
+        cut[14] = 0;
+        rfb_put_u16(cut + 15, 7); rfb_put_u16(cut + 17, 9);
+        CHECK(feed(&s, cut, sizeof(cut), dribble) == 0);
+        CHECK(sink.pointers == 2 && sink.last_x == 7 && sink.last_y == 9);
+    }
+}
+
+static void test_handshake_33(void)
+{
+    rfb_session s;
+    rfb_session_cfg cfg;
+    uint8_t b;
+
+    reset_sink();
+    cfg_800x600(&cfg);
+    CHECK(rfb_session_start(&s, &cfg, &OPS, NULL) == 0);
+
+    sink.outlen = 0;
+    CHECK(rfb_session_input(&s, (const uint8_t *)"RFB 003.003\n", 12) == 0);
+    CHECK(s.version == RFB_VER_3_3);
+    CHECK(sink.outlen == 4);                    /* u32 security type */
+    CHECK(rfb_get_u32(sink.out) == RFB_SEC_NONE);
+
+    sink.outlen = 0;
+    b = 0;                                      /* ClientInit: exclusive */
+    CHECK(rfb_session_input(&s, &b, 1) == 0);
+    CHECK(s.shared == 0);
+    CHECK(rfb_session_established(&s));
+    CHECK(sink.outlen == RFB_SERVER_INIT_FIXED_LEN + 6);
+}
+
+static void test_handshake_37(void)
+{
+    rfb_session s;
+    rfb_session_cfg cfg;
+    uint8_t b;
+
+    reset_sink();
+    cfg_800x600(&cfg);
+    CHECK(rfb_session_start(&s, &cfg, &OPS, NULL) == 0);
+
+    sink.outlen = 0;
+    CHECK(rfb_session_input(&s, (const uint8_t *)"RFB 003.007\n", 12) == 0);
+    CHECK(s.version == RFB_VER_3_7);
+    CHECK(sink.outlen == 2);
+
+    sink.outlen = 0;
+    b = RFB_SEC_NONE;
+    CHECK(rfb_session_input(&s, &b, 1) == 0);
+    CHECK(sink.outlen == 0);        /* 3.7: no SecurityResult for None */
+
+    b = 1;
+    CHECK(rfb_session_input(&s, &b, 1) == 0);
+    CHECK(rfb_session_established(&s));
+    CHECK(sink.outlen == RFB_SERVER_INIT_FIXED_LEN + 6);
+}
+
+static void test_apple_389_treated_as_38(void)
+{
+    rfb_session s;
+    rfb_session_cfg cfg;
+
+    reset_sink();
+    cfg_800x600(&cfg);
+    CHECK(rfb_session_start(&s, &cfg, &OPS, NULL) == 0);
+    CHECK(rfb_session_input(&s, (const uint8_t *)"RFB 003.889\n", 12) == 0);
+    CHECK(s.version == RFB_VER_3_8);
+}
+
+static void test_bad_inputs(void)
+{
+    rfb_session s;
+    rfb_session_cfg cfg;
+    uint8_t b;
+
+    /* Garbage greeting */
+    reset_sink();
+    cfg_800x600(&cfg);
+    CHECK(rfb_session_start(&s, &cfg, &OPS, NULL) == 0);
+    CHECK(rfb_session_input(&s, (const uint8_t *)"HTTP/1.1 200", 12) == -1);
+
+    /* Wrong security choice under 3.8: failure result then dead */
+    reset_sink();
+    CHECK(rfb_session_start(&s, &cfg, &OPS, NULL) == 0);
+    CHECK(rfb_session_input(&s, (const uint8_t *)"RFB 003.008\n", 12) == 0);
+    sink.outlen = 0;
+    b = RFB_SEC_VNC_AUTH;
+    CHECK(rfb_session_input(&s, &b, 1) == -1);
+    CHECK(sink.outlen == 4);
+    CHECK(rfb_get_u32(sink.out) == RFB_SEC_RESULT_FAILED);
+    CHECK(!rfb_session_established(&s));
+
+    /* Unknown message type in normal phase */
+    reset_sink();
+    CHECK(rfb_session_start(&s, &cfg, &OPS, NULL) == 0);
+    CHECK(rfb_session_input(&s, (const uint8_t *)"RFB 003.008\n", 12) == 0);
+    b = RFB_SEC_NONE;
+    CHECK(rfb_session_input(&s, &b, 1) == 0);
+    b = 1;
+    CHECK(rfb_session_input(&s, &b, 1) == 0);
+    b = 0xFF;
+    CHECK(rfb_session_input(&s, &b, 1) == -1);
+}
+
+int main(void)
+{
+    test_handshake_38(0);
+    test_handshake_38(1);       /* dribble: one byte at a time */
+    test_handshake_33();
+    test_handshake_37();
+    test_apple_389_treated_as_38();
+    test_bad_inputs();
+
+    if (failures) {
+        fprintf(stderr, "%d check(s) failed\n", failures);
+        return 1;
+    }
+    printf("all RFB session tests passed\n");
+    return 0;
+}

@@ -1,0 +1,82 @@
+/*
+ * rfb_session.h -- transport-agnostic RFB server session state machine.
+ *
+ * Owns the protocol only: version negotiation (3.8 advertised; 3.3/3.7
+ * accepted; unknown 3.x treated as 3.8 per docs/proposal.md), security
+ * (None in Phase 1; VNC Authentication arrives in Phase 3), ServerInit,
+ * and normal-phase client-message parsing. It never touches sockets:
+ * the caller feeds received bytes in via rfb_session_input() and supplies
+ * a write callback for output, so the same code runs under bsdsocket on
+ * the Amiga and plain BSD sockets in the host tests.
+ *
+ * Framebuffer updates are the caller's job: on_update_request reports what
+ * the client asked for, and the caller responds with rfb_encode_* output
+ * written through its own transport.
+ */
+#ifndef AMIRFB_RFB_SESSION_H
+#define AMIRFB_RFB_SESSION_H
+
+#include "rfb_types.h"
+#include "rfb_pixfmt.h"
+
+#define RFB_SESSION_MAX_ENCODINGS 32
+
+/* Negotiated protocol version */
+#define RFB_VER_3_3  33
+#define RFB_VER_3_7  37
+#define RFB_VER_3_8  38
+
+typedef struct rfb_session_ops {
+    /* Required. Return 0 on success, -1 on transport failure. */
+    int (*write)(void *ctx, const uint8_t *buf, size_t len);
+
+    /* Optional event callbacks (NULL to ignore). */
+    void (*on_update_request)(void *ctx, int incremental, uint16_t x,
+                              uint16_t y, uint16_t w, uint16_t h);
+    void (*on_key)(void *ctx, int down, uint32_t keysym);
+    void (*on_pointer)(void *ctx, uint8_t buttons, uint16_t x, uint16_t y);
+    void (*on_set_pixel_format)(void *ctx, const rfb_pixfmt *pf);
+    void (*on_encodings)(void *ctx, const int32_t *encodings, size_t count);
+} rfb_session_ops;
+
+typedef struct rfb_session_cfg {
+    uint16_t width, height;
+    rfb_pixfmt pixfmt;          /* server-native format for ServerInit */
+    const char *name;           /* desktop name; must outlive the session */
+    size_t name_len;
+} rfb_session_cfg;
+
+typedef struct rfb_session {
+    /* -- read-only for the caller -- */
+    int state;
+    int version;                /* RFB_VER_* once negotiated */
+    int shared;                 /* ClientInit shared flag */
+    rfb_pixfmt client_pixfmt;   /* starts as server format */
+    int32_t encodings[RFB_SESSION_MAX_ENCODINGS];
+    size_t num_encodings;
+
+    /* -- internal -- */
+    rfb_session_cfg cfg;
+    const rfb_session_ops *ops;
+    void *ctx;
+    uint8_t inbuf[64];
+    size_t inlen;
+    size_t need;
+    uint32_t enc_remaining;     /* SetEncodings entries still to consume */
+    uint32_t skip_remaining;    /* ClientCutText payload bytes to discard */
+} rfb_session;
+
+/* Initialise and send the ProtocolVersion greeting.
+ * Returns 0, or -1 if the write callback failed. */
+int rfb_session_start(rfb_session *s, const rfb_session_cfg *cfg,
+                      const rfb_session_ops *ops, void *ctx);
+
+/* Feed bytes received from the client. Handles partial and coalesced
+ * messages. Returns 0 to keep the connection, -1 on protocol error or
+ * write failure (caller should close). */
+int rfb_session_input(rfb_session *s, const uint8_t *data, size_t len);
+
+/* True once the handshake is complete and client messages flow. */
+int rfb_session_established(const rfb_session *s);
+
+#endif /* AMIRFB_RFB_SESSION_H */
