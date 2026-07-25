@@ -247,22 +247,27 @@ one VNC client shows Workbench. No acceleration mapping, no input.
    VM: full pass, clean shutdown.
 
 Exit criterion (as stated in the proposal): `vncviewer amiga-host:5900`
-shows a live Workbench. **Not literally achieved yet** — Workbench never
-automatically switches onto our board under free P96 2.1b, a documented
-version limitation (in-screen mode switching didn't exist until P96
-V3.3.0; see docs/p1.4-workbench-on-board.md), tracked separately and not
-resolved this phase.
+shows a live Workbench. **Achieved, literally, live** (2026-07-25): booted
+normally, opened `SYS:Prefs/ScreenMode` from the already-running
+Workbench, selected `amirfb:800x600 16bit`, hit Use — a real Python RFB
+client connected to port 5900 and read back 917,604/960,000 non-zero
+bytes, decoding to the actual live Workbench desktop (Prefs drawer
+window, title bar, memory-counter banner), byte-exact from our board's
+own framebuffer. See docs/p1.4-workbench-on-board.md's "CORRECTION"
+section — an earlier attempt to force this via
+`ENV:Sys/ScreenMode.prefs` at boot crashed and was wrongly diagnosed as a
+P96-version feature gate (V3.3.0+); it's actually narrower (a boot-timing
+issue specific to that forced-at-boot path), and doesn't block the
+interactive switch used above.
 
-What *is* verified live end-to-end (P1.3/P1.4 above): a manually-opened
-test screen on our board, with real graphics (`p96RectFill` colour bands)
-rendered by P96 into the board's actual on-board VRAM, read back
-byte-exact over a live RFB connection to a real client — the full driver
-→ board VRAM → RFB server → client pipeline, proven correct, just not
-with Workbench itself as the content. The scripted harness
+Also verified live end-to-end (P1.3/P1.4 above, independent of the above):
+a manually-opened test screen on our board, with real graphics
+(`p96RectFill` colour bands) rendered by P96 into the board's actual
+on-board VRAM, read back byte-exact over RFB. The scripted harness
 (`make test-emulator`) gives a repeatable protocol-level regression check
-on top of that. Retrying literal Workbench-on-board against the licensed
-iComp P96 3.x (which does support in-screen mode switching) is tracked in
-issue #20, not blocking Phase 1 closure.
+on top of both. "Boot directly onto our mode" (headless auto-boot with no
+manual ScreenMode step) remains open but is now a nice-to-have, not a
+blocker — tracked alongside issue #20's iComp P96 3.x retry.
 
 ### Phase 2 — acceleration mapping + input (50–75h)
 
