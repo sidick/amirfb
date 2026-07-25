@@ -330,6 +330,39 @@ static void AmirfbSetSpriteColor(struct BoardInfo *bi __asm("a0"),
     (void)bi; (void)index; (void)red; (void)green; (void)blue; (void)format;
 }
 
+/* Three more driver-owned vectors with no *Default counterpart (verified
+ * against boardinfo.h), unrelated to any feature we implement in Phase 1
+ * but still real crash risks if left NULL and called anyway -- same
+ * never-leave-a-required-vector-unset principle as the sprite stubs
+ * above (per the p96-driver-development skill / reference-boardinfo-abi.md). */
+
+/* Screen dragging (split-scroll) is not a Phase 1 feature; no split
+ * position to program. */
+static void AmirfbSetSplitPosition(struct BoardInfo *bi __asm("a0"),
+                                   SHORT ypos __asm("d0"))
+{
+    (void)bi; (void)ypos;
+}
+
+/* Only meaningful for boards that switch VRAM access mode per format;
+ * Phase 1 has exactly one format and one allocation pool to reinit. */
+static void AmirfbReInitMemory(struct BoardInfo *bi __asm("a0"),
+                               RGBFTYPE format __asm("d7"))
+{
+    (void)bi; (void)format;
+}
+
+/* Fixed-address allocation is only needed for screen dragging (which we
+ * don't support); report failure rather than silently pretending to
+ * honour a target address we can't allocate at. */
+static APTR AmirfbAllocCardMemAbs(struct BoardInfo *bi __asm("a0"),
+                                  ULONG size __asm("d0"),
+                                  char *target __asm("a1"))
+{
+    (void)bi; (void)size; (void)target;
+    return NULL;
+}
+
 /* ---- InitCard ------------------------------------------------------------
  * a1 = ToolTypes: a NULL-terminated STRPTR array (icon do_ToolTypes format;
  * confirmed against PiccoloSD64.card.asm's DACHACK scan loop). Phase 1
@@ -409,6 +442,9 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
     bi->SetSpritePosition         = AmirfbSetSpritePosition;
     bi->SetSpriteImage           = AmirfbSetSpriteImage;
     bi->SetSpriteColor           = AmirfbSetSpriteColor;
+    bi->SetSplitPosition          = AmirfbSetSplitPosition;
+    bi->ReInitMemory               = AmirfbReInitMemory;
+    bi->AllocCardMemAbs            = AmirfbAllocCardMemAbs;
 
     /* Deliberately untouched: every render vector (FillRect, BlitRect,
      * BlitTemplate, DrawLine, ...) stays pointed at the core's *Default
