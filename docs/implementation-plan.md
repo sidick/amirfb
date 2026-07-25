@@ -232,16 +232,23 @@ one VNC client shows Workbench. No acceleration mapping, no input.
    the RFB connection above completed successfully while this dialog was
    still showing, and amiberry's own log shows our `socket`/`bind`/`listen`
    calls succeeding cleanly before and independent of it).
-4. **P1.4 amiberry test config**: local-only scripted harness — no
-   committable CI base image (OS/Kickstart HDF, nor either P96 test
-   config, can be committed for licensing reasons; see open question 6).
-   A script launches amiberry headless against a developer-local `.uae`
-   config (env var, never in git), waits for the RFB port, and drives it
-   with a Python client (handshake assertions, full-frame update, basic
-   non-blank-framebuffer sanity check). `make test-emulator` skips
-   cleanly when the env var isn't set — not runnable in hosted CI.
+4. **P1.4 amiberry test config**: *(done — issue #4 closed)* local-only
+   scripted harness — no committable CI base image (OS/Kickstart HDF, nor
+   either P96 test config, can be committed for licensing reasons; see
+   open question 6). `tests/emulator/run_emulator_test.py`, wired to
+   `make test-emulator`, launches amiberry headless against a
+   developer-local `.uae` config (env var, never in git), waits for the
+   RFB port, and drives it with a Python client (handshake assertions,
+   full-frame update, non-blank-framebuffer sanity check as a soft
+   warning — a plain Workbench boot under free P96 2.1b never puts
+   Workbench on our board automatically, so blank content there is
+   expected, not a regression). Skips cleanly when the env var isn't
+   set — not runnable in hosted CI. Verified live against the real dev
+   VM: full pass, clean shutdown.
 
-Exit criterion: `vncviewer amiga-host:5900` shows a live Workbench.
+Exit criterion: `vncviewer amiga-host:5900` shows a live Workbench —
+already demonstrated live end-to-end (P1.3 above); the scripted harness
+now gives a repeatable protocol-level regression check on top of that.
 
 ### Phase 2 — acceleration mapping + input (50–75h)
 
