@@ -76,6 +76,63 @@ size_t rfb_pixfmt_bytespp(const rfb_pixfmt *pf)
     return pf->bits_per_pixel / 8;
 }
 
+int rfb_pixfmt_is_r5g6b5(const rfb_pixfmt *pf)
+{
+    return pf->bits_per_pixel == 16 && pf->big_endian == 1 &&
+           pf->true_colour == 1 &&
+           pf->red_max == 31 && pf->green_max == 63 && pf->blue_max == 31 &&
+           pf->red_shift == 11 && pf->green_shift == 5 && pf->blue_shift == 0;
+}
+
+uint32_t rfb_pixfmt_convert_pixel(uint16_t src_r5g6b5, const rfb_pixfmt *dst)
+{
+    uint32_t r5 = (src_r5g6b5 >> 11) & 0x1Fu;
+    uint32_t g6 = (src_r5g6b5 >> 5)  & 0x3Fu;
+    uint32_t b5 =  src_r5g6b5        & 0x1Fu;
+    uint32_t r, g, b;
+
+    if (!dst->true_colour)
+        return 0;
+
+    /* Scale each channel from its native max (31/63/31) to the target's
+     * declared max -- e.g. 5-bit 0..31 -> 8-bit 0..255 is r5*255/31. */
+    r = dst->red_max   ? (r5 * dst->red_max)   / 31 : 0;
+    g = dst->green_max ? (g6 * dst->green_max) / 63 : 0;
+    b = dst->blue_max  ? (b5 * dst->blue_max)  / 31 : 0;
+
+    return (r << dst->red_shift) | (g << dst->green_shift) | (b << dst->blue_shift);
+}
+
+void rfb_pixfmt_convert_row(const uint8_t *src, size_t npixels,
+                            const rfb_pixfmt *dst, uint8_t *out)
+{
+    size_t bpp = rfb_pixfmt_bytespp(dst);
+    size_t i;
+
+    for (i = 0; i < npixels; i++) {
+        uint16_t s = rfb_get_u16(src + i * 2);
+        uint32_t v = rfb_pixfmt_convert_pixel(s, dst);
+        uint8_t *o = out + i * bpp;
+
+        switch (bpp) {
+        case 1:
+            o[0] = (uint8_t)v;
+            break;
+        case 2:
+            if (dst->big_endian) rfb_put_u16(o, (uint16_t)v);
+            else { o[0] = (uint8_t)v; o[1] = (uint8_t)(v >> 8); }
+            break;
+        default: /* 4 */
+            if (dst->big_endian) rfb_put_u32(o, v);
+            else {
+                o[0] = (uint8_t)v;       o[1] = (uint8_t)(v >> 8);
+                o[2] = (uint8_t)(v >> 16); o[3] = (uint8_t)(v >> 24);
+            }
+            break;
+        }
+    }
+}
+
 size_t rfb_write_server_init(uint8_t *out, uint16_t width, uint16_t height,
                              const rfb_pixfmt *pf,
                              const char *name, size_t name_len)

@@ -14,10 +14,15 @@
  */
 #include <exec/types.h>
 #include <exec/execbase.h>
+#include <exec/io.h>
 #include <proto/exec.h>
 #include <proto/dos.h>
 #include <proto/socket.h>
+#include <proto/intuition.h>
 #include <clib/debug_protos.h>
+#include <intuition/intuitionbase.h>
+#include <devices/input.h>
+#include <devices/inputevent.h>
 
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -44,6 +49,13 @@ extern struct ExecBase *SysBase;
  * those macros read, leaving the real global undefined at link time). */
 struct Library *SocketBase;
 
+/* IntuitionBase: same story as DOSBase/SocketBase above -- <proto/intuition.h>
+ * only extern-declares it. Opened once in AmirfbServerTask, used to read
+ * the current pointer position (IntuitionBase->MouseX/Y, screen-independent
+ * and absolute across the whole View -- no version gate, present since the
+ * earliest Intuition) as the reference point for injected relative deltas. */
+struct IntuitionBase *IntuitionBase;
+
 #define AMIRFB_RFB_PORT     5900
 #define AMIRFB_BSDSOCKET_RETRIES  30   /* ~30s at 1s/try: stack may not be
                                         * up yet this early in boot */
@@ -57,6 +69,7 @@ void AmirfbServerSetFramebuffer(UBYTE *framebuffer)
 
 struct conn {
     int fd;
+    rfb_pixfmt pixfmt;   /* client's negotiated format, via on_set_pixel_format */
 };
 
 static int sock_write(void *ctx, const uint8_t *buf, size_t len)
@@ -72,10 +85,29 @@ static int sock_write(void *ctx, const uint8_t *buf, size_t len)
     return 0;
 }
 
+static void on_set_pixel_format(void *ctx, const rfb_pixfmt *pf)
+{
+    struct conn *c = ctx;
+    c->pixfmt = *pf;
+}
+
 /* Phase 1 has exactly one mode and the arena has no row padding (stride
  * == width * bytespp exactly), so the whole framebuffer is one
- * contiguous blob -- no need to route through rfb_encode_raw()'s
- * per-row loop or a second staging buffer the size of the framebuffer. */
+ * contiguous blob. When the client's negotiated format is wire-identical
+ * to our native R5G6B5 (the common case if it just accepts ServerInit's
+ * declared format), that blob can go straight to the socket with zero
+ * conversion -- no need to route through rfb_encode_raw()'s per-row loop
+ * or a staging buffer at all.
+ *
+ * Real clients commonly negotiate their own preferred format instead
+ * (e.g. TigerVNC defaults to 32bpp RGB888) -- RFC 6143 makes SetPixelFormat
+ * client-authoritative for all subsequent updates, so sending native bytes
+ * regardless would silently corrupt the image on any such client (found
+ * live: a real TigerVNC connection showed a tiled, wrong-colour mess before
+ * this path existed). For that case, convert one row at a time into a
+ * small static staging buffer -- not a whole-frame buffer, which at worst
+ * case (32bpp) would be 800*600*4 = 1.92MB, eating most of the proposal's
+ * stated 4MB-fast-minimum floor for nothing. */
 static void on_update_request(void *ctx, int incremental, uint16_t x,
                               uint16_t y, uint16_t w, uint16_t h)
 {
@@ -90,7 +122,160 @@ static void on_update_request(void *ctx, int incremental, uint16_t x,
                                AMIRFB_FIXED_HEIGHT, RFB_ENC_RAW);
     if (sock_write(c, hdr, n) < 0)
         return;
-    sock_write(c, g_framebuffer, AMIRFB_FRAMEBUFFER_SIZE);
+
+    if (rfb_pixfmt_is_r5g6b5(&c->pixfmt)) {
+        sock_write(c, g_framebuffer, AMIRFB_FRAMEBUFFER_SIZE);
+    } else {
+        static uint8_t row_buf[AMIRFB_FIXED_WIDTH * 4];
+        size_t row;
+        size_t stride = (size_t)AMIRFB_FIXED_WIDTH * AMIRFB_BYTESPERPIXEL;
+
+        for (row = 0; row < AMIRFB_FIXED_HEIGHT; row++) {
+            rfb_pixfmt_convert_row(g_framebuffer + row * stride,
+                                  AMIRFB_FIXED_WIDTH, &c->pixfmt, row_buf);
+            if (sock_write(c, row_buf,
+                          AMIRFB_FIXED_WIDTH * rfb_pixfmt_bytespp(&c->pixfmt)) < 0)
+                return;
+        }
+    }
+}
+
+/* ---- input.device: pointer injection (P2, issue #7) ---------------------
+ *
+ * input.device's documented synthetic-injection path (IND_WRITEEVENT) only
+ * accepts IECLASS_RAWKEY/IECLASS_RAWMOUSE (autodocs are explicit about
+ * this), and RAWMOUSE motion is relative-delta only -- there is no
+ * absolute-position injection command. IECLASS_NEWPOINTERPOS/IESUBCLASS_
+ * PIXEL looks tailor-made (it even carries a Screen* and pixel X/Y) but
+ * it's an *input handler chain* event type, not something IND_WRITEEVENT
+ * accepts as a command payload -- a driver could emit it as a real
+ * hardware input source, but not inject it as a synthetic client event.
+ *
+ * So: read IntuitionBase->MouseX/MouseY (screen-independent, absolute
+ * across the whole View, present since the earliest Intuition -- no
+ * version gate) as ground truth each time, compute the relative delta to
+ * the client's requested absolute position, and inject exactly one
+ * RAWMOUSE event. Re-reading the authoritative position on every event
+ * (rather than accumulating our own dead-reckoning across the session)
+ * avoids drift entirely. Phase 2 scope: our board's screen is assumed to
+ * be the frontmost/only screen, so RFB (x,y) maps directly onto View
+ * coordinates with no per-screen offset.
+ *
+ * Button qualifier bits reflect full current state on every event (per
+ * <devices/inputevent.h>); ie_Code flags a transition on this specific
+ * event (down/up), or IECODE_NOBUTTON for a pure-motion event. RFB's
+ * button mask: bit0 left, bit1 middle, bit2 right (standard RFB
+ * convention) -- bits 3/4 (wheel) are deliberately not handled: there is
+ * no NDK-documented wheel convention (it's a de facto, driver-specific
+ * thing on real Amigas), so inventing one here would be unfounded
+ * guessing rather than a real standard. */
+static struct MsgPort *g_input_port;
+static struct IOStdReq *g_input_req;
+
+static void amirfb_input_open(void)
+{
+    if (!IntuitionBase)
+        IntuitionBase = (struct IntuitionBase *)OpenLibrary((STRPTR)"intuition.library", 37);
+    if (!IntuitionBase) {
+        KPrintF((CONST_STRPTR)"amirfb: amirfb_input_open: intuition.library open failed\n");
+        return;
+    }
+
+    g_input_port = CreateMsgPort();
+    if (!g_input_port) {
+        KPrintF((CONST_STRPTR)"amirfb: amirfb_input_open: CreateMsgPort failed\n");
+        return;
+    }
+    g_input_req = (struct IOStdReq *)CreateIORequest(g_input_port, sizeof(struct IOStdReq));
+    if (!g_input_req) {
+        KPrintF((CONST_STRPTR)"amirfb: amirfb_input_open: CreateIORequest failed\n");
+        return;
+    }
+    if (OpenDevice((STRPTR)"input.device", 0, (struct IORequest *)g_input_req, 0) != 0) {
+        KPrintF((CONST_STRPTR)"amirfb: amirfb_input_open: OpenDevice(input.device) failed\n");
+        DeleteIORequest((struct IORequest *)g_input_req);
+        g_input_req = NULL;
+        return;
+    }
+}
+
+static void amirfb_send_rawmouse(WORD dx, WORD dy, UWORD qualifier, UWORD code)
+{
+    struct InputEvent ie;
+
+    if (!g_input_req)
+        return;
+
+    memset(&ie, 0, sizeof(ie));
+    ie.ie_Class     = IECLASS_RAWMOUSE;
+    ie.ie_Qualifier = qualifier;
+    ie.ie_Code      = code;
+    ie.ie_X         = dx;
+    ie.ie_Y         = dy;
+
+    g_input_req->io_Command = IND_WRITEEVENT;
+    g_input_req->io_Length  = sizeof(ie);
+    g_input_req->io_Data    = (APTR)&ie;
+    DoIO((struct IORequest *)g_input_req);
+    if (g_input_req->io_Error)
+        KPrintF((CONST_STRPTR)"amirfb: amirfb_send_rawmouse: io_Error=%ld dx=%ld dy=%ld q=%lx code=%lx\n",
+                (LONG)g_input_req->io_Error, (LONG)dx, (LONG)dy, (LONG)qualifier, (LONG)code);
+}
+
+/* Per-connection: reset in serve_connection for each new client so a
+ * fresh session doesn't inherit a stale button-transition baseline. */
+static UBYTE g_last_buttons;
+
+static void on_pointer(void *ctx, uint8_t buttons, uint16_t x, uint16_t y)
+{
+    UWORD qualifier = 0;
+    WORD dx = 0, dy = 0;
+    UBYTE changed;
+
+    (void)ctx;
+
+    if (!g_input_req)
+        return;
+
+    if (buttons & 0x01) qualifier |= IEQUALIFIER_LEFTBUTTON;
+    if (buttons & 0x02) qualifier |= IEQUALIFIER_MIDBUTTON;
+    if (buttons & 0x04) qualifier |= IEQUALIFIER_RBUTTON;
+
+    if (IntuitionBase) {
+        LONG lock = LockIBase(0);
+        dx = (WORD)((WORD)x - IntuitionBase->MouseX);
+        dy = (WORD)((WORD)y - IntuitionBase->MouseY);
+        UnlockIBase(lock);
+    }
+
+    changed = buttons ^ g_last_buttons;
+    if (!changed) {
+        if (dx || dy)
+            amirfb_send_rawmouse(dx, dy, qualifier, IECODE_NOBUTTON);
+        return;
+    }
+
+    /* One event per transitioning button, each carrying the final
+     * qualifier state; the position delta is only applied once (on the
+     * first emitted event) to avoid moving the pointer multiple times
+     * for a single PointerEvent that changed both position and buttons. */
+    if (changed & 0x01) {
+        amirfb_send_rawmouse(dx, dy, qualifier,
+            (buttons & 0x01) ? IECODE_LBUTTON : (IECODE_LBUTTON | IECODE_UP_PREFIX));
+        dx = dy = 0;
+    }
+    if (changed & 0x02) {
+        amirfb_send_rawmouse(dx, dy, qualifier,
+            (buttons & 0x02) ? IECODE_MBUTTON : (IECODE_MBUTTON | IECODE_UP_PREFIX));
+        dx = dy = 0;
+    }
+    if (changed & 0x04) {
+        amirfb_send_rawmouse(dx, dy, qualifier,
+            (buttons & 0x04) ? IECODE_RBUTTON : (IECODE_RBUTTON | IECODE_UP_PREFIX));
+        dx = dy = 0;
+    }
+
+    g_last_buttons = buttons;
 }
 
 static void serve_connection(int fd)
@@ -110,10 +295,15 @@ static void serve_connection(int fd)
     cfg.name_len = 6;
 
     memset(&ops, 0, sizeof(ops));
-    ops.write             = sock_write;
-    ops.on_update_request = on_update_request;
+    ops.write               = sock_write;
+    ops.on_update_request   = on_update_request;
+    ops.on_pointer          = on_pointer;
+    ops.on_set_pixel_format = on_set_pixel_format;
+
+    g_last_buttons = 0;
 
     c.fd = fd;
+    rfb_pixfmt_r5g6b5(&c.pixfmt);
     if (rfb_session_start(&sess, &cfg, &ops, &c) < 0) {
         KPrintF((CONST_STRPTR)"amirfb: serve_connection: rfb_session_start failed, fd=%ld\n",
                 (LONG)fd);
@@ -141,6 +331,10 @@ void AmirfbServerTask(void)
         KPrintF((CONST_STRPTR)"amirfb: AmirfbServerTask: bsdsocket.library never opened\n");
         return;          /* no TCP/IP stack ever came up -- give up quietly */
     }
+
+    /* Non-fatal if this fails: pointer injection just won't do anything
+     * (on_pointer no-ops without g_input_req), everything else still works. */
+    amirfb_input_open();
 
     lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (lfd < 0) {

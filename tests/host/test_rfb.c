@@ -56,6 +56,46 @@ static void test_pixfmt_serialise(void)
     CHECK(rfb_pixfmt_read(&back, wire) == -1);
 }
 
+static void test_pixfmt_convert(void)
+{
+    rfb_pixfmt native, a8r8g8b8, little16;
+    uint8_t row[8];
+
+    rfb_pixfmt_r5g6b5(&native);
+    CHECK(rfb_pixfmt_is_r5g6b5(&native));
+
+    rfb_pixfmt_a8r8g8b8(&a8r8g8b8);
+    CHECK(!rfb_pixfmt_is_r5g6b5(&a8r8g8b8));
+
+    /* White (all channels maxed in R5G6B5) -> white in any true-colour target. */
+    CHECK(rfb_pixfmt_convert_pixel(0xFFFF, &a8r8g8b8) == 0x00FFFFFFu);
+    /* Black -> black. */
+    CHECK(rfb_pixfmt_convert_pixel(0x0000, &a8r8g8b8) == 0u);
+    /* Pure red (r5=31,g6=0,b5=0) -> red channel maxed, others zero, shifted to bits 16-23. */
+    CHECK(rfb_pixfmt_convert_pixel(0xF800, &a8r8g8b8) == (255u << 16));
+
+    /* Row conversion, big-endian 32bpp target: two pixels, white then black. */
+    {
+        uint8_t src[4];
+        rfb_put_u16(src, 0xFFFF);
+        rfb_put_u16(src + 2, 0x0000);
+        rfb_pixfmt_convert_row(src, 2, &a8r8g8b8, row);
+        CHECK(rfb_get_u32(row) == 0x00FFFFFFu);
+        CHECK(rfb_get_u32(row + 4) == 0u);
+    }
+
+    /* Same, but little-endian target: byte order should reverse. */
+    little16 = native;
+    little16.big_endian = 0;
+    CHECK(!rfb_pixfmt_is_r5g6b5(&little16)); /* endianness differs from native */
+    {
+        uint8_t src[2];
+        rfb_put_u16(src, 0xFFFF);
+        rfb_pixfmt_convert_row(src, 1, &little16, row);
+        CHECK(row[0] == 0xFF && row[1] == 0xFF); /* white round-trips regardless of order */
+    }
+}
+
 static void test_server_init(void)
 {
     rfb_pixfmt pf;
@@ -114,6 +154,7 @@ int main(void)
 {
     test_wire_helpers();
     test_pixfmt_serialise();
+    test_pixfmt_convert();
     test_server_init();
     test_raw_encode();
     test_copyrect_and_update_header();

@@ -36,6 +36,25 @@ int rfb_pixfmt_read(rfb_pixfmt *pf, const uint8_t *in);
 /* Bytes per pixel for a format. */
 size_t rfb_pixfmt_bytespp(const rfb_pixfmt *pf);
 
+/* True if `pf` is wire-identical to the server's native R5G6B5 format
+ * (including endianness) -- i.e. the raw framebuffer bytes can be sent
+ * to the client as-is, with zero per-pixel conversion. */
+int rfb_pixfmt_is_r5g6b5(const rfb_pixfmt *pf);
+
+/* Convert one pixel from the server's native big-endian R5G6B5 (as
+ * stored directly in the Amiga framebuffer) to an arbitrary
+ * client-negotiated true-colour format, returned as a plain integer
+ * (caller packs it per dst->bits_per_pixel/big_endian). CLUT targets
+ * (true_colour == 0) are not supported and convert to 0. */
+uint32_t rfb_pixfmt_convert_pixel(uint16_t src_r5g6b5, const rfb_pixfmt *dst);
+
+/* Convert npixels of native big-endian R5G6B5 source (2 bytes/pixel) into
+ * dst's wire format. out must hold npixels * rfb_pixfmt_bytespp(dst)
+ * bytes. Safe to call with dst == a native R5G6B5 format too (though
+ * rfb_pixfmt_is_r5g6b5() lets the caller skip this entirely then). */
+void rfb_pixfmt_convert_row(const uint8_t *src, size_t npixels,
+                            const rfb_pixfmt *dst, uint8_t *out);
+
 /* ServerInit message (§7.3.2): width, height, server pixel format, name.
  * Writes into out (which must hold RFB_SERVER_INIT_FIXED_LEN + name_len)
  * and returns the total length. */
