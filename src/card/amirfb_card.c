@@ -28,18 +28,30 @@
  * 2026-07-25): FindCard/InitCard both succeed; P96CheckBoards reports
  * "Board 0: amirfb.card", 960000 bytes (== 800*600*2, exactly our arena),
  * RGBFormats R5G6B5 -- our capability fields round-trip through the real
- * engine correctly. OPEN QUESTION (issue #2): ModeList enumerates zero
- * modes for this board (Avnc's board, with a full custom driver, does
- * show modes with no Picasso96Settings file present either, so a missing
- * settings file is not the differentiator). Bumping MaxHorValue/
- * MaxVerValue above MaxHorResolution/MaxVerResolution (blanking headroom)
- * did not change the result. Next things to try: instrument with
- * p96-experiment's dbdump/mrgspy captures against a real board for
- * comparison, or check whether ResolvePixelClock/CalculateMemory's return
- * values are read as a fit/support gate during mode enumeration (both
- * currently always "succeed" unconditionally). Not blocking: the ABI
- * wiring and struct layout are proven correct by CheckBoards; this is a
- * mode-registration detail to chase separately.
+ * engine correctly.
+ *
+ * RESOLVED (issue #2, docs/p1.2-mode-registration-findings.md): earlier
+ * ModeList showed zero modes because we never populated
+ * bi->ResolutionsList. Per settings.h's own comment ("only used within
+ * rtg.library") and confirmed against Amiberry's own working uaegfx
+ * driver (src/osdep/picasso96.cpp addmode()/FillBoardInfo()): a card
+ * driver is expected to build its own struct LibResolution + struct
+ * ModeInfo and AddTail() them onto bi->ResolutionsList during InitCard --
+ * this is NOT automatic, has nothing to do with DEVS:Picasso96Settings
+ * (that's a separate, optional user-configuration layer), and the core
+ * does its own display-database injection FROM whatever is in this list.
+ * Ruled out before finding this: BoardType registration status
+ * (BT_uaegfx vs BT_Prototype7, isolated and combined with a settings
+ * file) -- three independent negative results, see the findings doc.
+ *
+ * VERIFIED FIXED live (2026-07-25): with AmirfbRegisterResolution() added,
+ * ModeList reports "amirfb.card: 800x600 16 bit HiColor RGB"; the mode's
+ * ModeNotAvailable() is 0 (available, versus 8192 on the old
+ * auto-placeholder); and a screen opens successfully at 800x600 via both
+ * plain Intuition OpenScreenTagList and p96OpenScreenTags. Phase 1's
+ * "a VNC client shows Workbench" exit criterion is now reachable from the
+ * card-driver side -- remaining Phase 1 work is the server task (P1.3)
+ * and amiberry test config (P1.4), not anything in this file.
  */
 
 #include <exec/types.h>
@@ -65,6 +77,75 @@ static const char LibIdString[] = "amirfb.card 0.1 (AmiRFB, Phase 1)\r\n";
 
 #define LIBVERSION  0
 #define LIBREVISION 1
+
+/* ---- Resolution registration --------------------------------------------
+ * A card driver populates bi->ResolutionsList itself (settings.h documents
+ * struct LibResolution as "only used within rtg.library"); the core does
+ * NOT synthesise resolutions from capability fields alone -- see the
+ * verification note atop this file. Confirmed against Amiberry's own
+ * working uaegfx driver (src/osdep/picasso96.cpp addmode()/FillBoardInfo()),
+ * whose exact working values we reuse below for the timing placeholders
+ * (we have no real CRTC, so these are deliberately not invented VESA-style
+ * numbers): HorTotal/VerTotal = dimension+8, trivial 2-pixel sync/8-pixel
+ * blank, Clock/ClockDivide=98/14, PixelClock = width*height*60.
+ *
+ * DisplayID is entirely ours to choose (unlike the old auto-placeholder,
+ * where the core picked one itself) -- 0x6000_1000 is just an unclaimed
+ * block distinct from native (0x0000), this VM's Altais board (0x0002),
+ * and Amiberry's own uaegfx scheme (0x5000+).
+ */
+#define AMIRFB_DISPLAY_ID 0x60001000UL
+
+static BOOL AmirfbRegisterResolution(struct BoardInfo *bi)
+{
+    struct LibResolution *res;
+    struct ModeInfo *mi;
+    static const char name[] = "amirfb:800x600";
+    int i;
+
+    res = (struct LibResolution *)AllocMem(sizeof(struct LibResolution),
+                                           MEMF_PUBLIC | MEMF_CLEAR);
+    mi  = (struct ModeInfo *)AllocMem(sizeof(struct ModeInfo),
+                                      MEMF_PUBLIC | MEMF_CLEAR);
+    if (!res || !mi) {
+        if (res) FreeMem(res, sizeof(struct LibResolution));
+        if (mi)  FreeMem(mi, sizeof(struct ModeInfo));
+        return FALSE;
+    }
+
+    mi->Active       = 1;
+    mi->Width        = AMIRFB_FIXED_WIDTH;
+    mi->Height       = AMIRFB_FIXED_HEIGHT;
+    mi->Depth        = 16;
+    mi->Flags        = 0;
+    mi->HorTotal     = AMIRFB_FIXED_WIDTH + 8;
+    mi->HorBlankSize = 8;
+    mi->HorSyncStart = 2;
+    mi->HorSyncSize  = 2;
+    mi->VerTotal     = AMIRFB_FIXED_HEIGHT + 8;
+    mi->VerBlankSize = 8;
+    mi->VerSyncStart = 2;
+    mi->VerSyncSize  = 2;
+    mi->pll1.Clock       = 98;
+    mi->pll2.ClockDivide = 14;
+    mi->PixelClock   = (ULONG)AMIRFB_FIXED_WIDTH * AMIRFB_FIXED_HEIGHT * 60;
+
+    res->P96ID[0] = 'A'; res->P96ID[1] = 'R'; res->P96ID[2] = 'F';
+    res->P96ID[3] = 'B'; res->P96ID[4] = '-'; res->P96ID[5] = '0';
+    for (i = 0; name[i] && i < MAXRESOLUTIONNAMELENGTH - 1; i++)
+        res->Name[i] = name[i];
+    res->Name[i] = '\0';
+
+    res->DisplayID      = AMIRFB_DISPLAY_ID;
+    res->Width          = AMIRFB_FIXED_WIDTH;
+    res->Height         = AMIRFB_FIXED_HEIGHT;
+    res->Flags          = P96F_PUBLIC;
+    res->Modes[HICOLOR] = mi;
+    res->BoardInfo      = bi;
+
+    AddTail((struct List *)&bi->ResolutionsList, (struct Node *)res);
+    return TRUE;
+}
 
 /* ---- FindCard / InitCard ------------------------------------------------
  * Standard AmigaOS library calls: a6 = struct CardBase * (our library
@@ -451,6 +532,13 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
      * CPU renderer, installed before InitCard ran. Phase 2 overrides only
      * FillRect (-> RRE) and same-format BlitRect (-> CopyRect); see
      * issue #6. */
+
+    /* Without this, the board initialises but advertises no usable mode
+     * (ModeList/p96AllocModeListTags show nothing) -- see the
+     * verification note atop this file. A failed allocation here is not
+     * fatal to the board existing, just to it being useful; degrade
+     * rather than fail InitCard outright. */
+    AmirfbRegisterResolution(bi);
 
     return TRUE;
 }
