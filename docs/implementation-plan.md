@@ -143,21 +143,24 @@ amirfb/
     └── patch_tooltype.py      # rewrite one ToolType string in a classic .info icon
 ```
 
-**P1.2 status (2026-07-25): FindCard/InitCard verified live.** Built as a
-real AUTOINIT Exec library (`src/card/amirfb_card.c` + `libstart.S`,
-1,544 bytes — smaller than Avnc's proven 5,948-byte `p96fb.card`) and
-tested under the dev VM's free P96 (rtg.library 40.3945) using the decided
-stock-monitor architecture: a copy of the stock P96 monitor binary with an
-icon tooltype-patched to `BOARDTYPE=amirfb` (via the new
-`tools/patch_tooltype.py`, a general variable-length `.info` ToolType
-rewriter). Result: `P96CheckBoards` reports `Board 0: amirfb.card`,
-960,000 bytes (== 800×600×2, exactly our arena), RGBFormats `R5G6B5` — the
+**P1.2 status (2026-07-25): COMPLETE, verified live end-to-end.** Built as
+a real AUTOINIT Exec library (`src/card/amirfb_card.c` + `libstart.S`)
+and tested under the dev VM's free P96 (rtg.library 40.3945) using the
+decided stock-monitor architecture: a copy of the stock P96 monitor
+binary with an icon tooltype-patched to `BOARDTYPE=amirfb` (via
+`tools/patch_tooltype.py`). `P96CheckBoards` reports `Board 0:
+amirfb.card`, 960,000 bytes (== 800×600×2), RGBFormats `R5G6B5` — the
 BoardInfo ABI wiring, struct layout, and library boilerplate are all
-confirmed correct against the real free-P96 baseline. Open question
-carried into further P1.2 work: `ModeList` enumerates zero modes for the
-board despite correct capability fields (see the verification note atop
-`amirfb_card.c` and issue #2 for hypotheses); this does not block treating
-the ABI-contact risk as resolved.
+correct. The follow-up mystery (`ModeList` initially showed zero modes)
+is resolved: a card driver must build its own `struct LibResolution` +
+`struct ModeInfo` and add them to `bi->ResolutionsList` itself during
+`InitCard` (confirmed against Amiberry's own working uaegfx source,
+`~/src/amiberry/src/osdep/picasso96.cpp`) — not automatic from capability
+fields, unrelated to `DEVS:Picasso96Settings`. With
+`AmirfbRegisterResolution()` added, `ModeList` shows `amirfb.card:
+800x600 16 bit HiColor RGB`, and a screen opens successfully via both
+plain Intuition and `p96OpenScreenTags`. Full story:
+`docs/p1.2-mode-registration-findings.md`, issue #2 (closed).
 
 ## 6. Phases → concrete milestones
 
@@ -180,11 +183,9 @@ one VNC client shows Workbench. No acceleration mapping, no input.
    Host-tested against a Python client on loopback. *(done)*
 2. **P1.2 Card skeleton that P96 accepts**: `amirfb.card` exporting
    FindCard/InitCard; fast-RAM arena registered as board memory; one
-   ModeInfo; SetSwitch/SetDacMode/etc. as no-ops sufficient for the free
-   rtg.library to bring up a screen. Reference: PiccoloSD64.card.asm +
-   reference-boardinfo-abi.md + Avnc findings. **This is the schedule risk;
-   timebox and probe early.** Validation: `p96-experiment`'s
-   cardprobe/monprobe tools run against our card.
+   registered, openable 800×600 R5G6B5 mode. *(done — verified live: a
+   screen opens successfully via both plain Intuition and
+   p96OpenScreenTags; see docs/p1.2-mode-registration-findings.md)*
 3. **P1.3 Server process on Amiga**: per the proposal's execution model, the
    driver spawns the server with CreateNewProc at init; the server owns
    bsdsocket (sockets belong to the opening process), runs at priority
