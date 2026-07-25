@@ -147,10 +147,13 @@ Estimates from the proposal (total ~200–300h to 1.0).
 Goal: fixed 800×600×16 mode, shadow FB, Raw-encoding server, amiberry-hosted,
 one VNC client shows Workbench. No acceleration mapping, no input.
 
-0. **P1.0 Avnc study**: obtain Avnc (Aminet) and its documentation; read the
-   driver and note everything transferable — card-init sequence against
-   period P96, how its driver reported rectangles, what broke. Required
-   reading per the proposal before any card work.
+0. **P1.0 Avnc study**: materials fetched from
+   http://dspach.free.fr/amiga/avnc/ into `docs/avnc/` (beta6b archive +
+   doc; binary-only, no source — clean-room: observable behaviour and docs
+   only). Initial findings in `docs/avnc/README.md`; headline: its
+   `p96fb.card` is **~6KB**, so the card-init surface period P96 requires
+   is small. Remaining: run beta6b under amiberry (040+MMU config) and
+   observe its P96 integration live.
 1. **P1.1 Portable RFB core**: handshake (3.8 + 3.3/3.7 fallback), security
    None, ServerInit, FramebufferUpdateRequest → full-frame Raw update.
    Host-tested against a Python client on loopback. *(done)*
