@@ -232,8 +232,14 @@ one VNC client shows Workbench. No acceleration mapping, no input.
    the RFB connection above completed successfully while this dialog was
    still showing, and amiberry's own log shows our `socket`/`bind`/`listen`
    calls succeeding cleanly before and independent of it).
-4. **P1.4 amiberry test config**: HDF with OS 3.2 + free P96 + stack;
-   scripted boot; screenshot check via Python RFB client.
+4. **P1.4 amiberry test config**: local-only scripted harness — no
+   committable CI base image (OS/Kickstart HDF, nor either P96 test
+   config, can be committed for licensing reasons; see open question 6).
+   A script launches amiberry headless against a developer-local `.uae`
+   config (env var, never in git), waits for the RFB port, and drives it
+   with a Python client (handshake assertions, full-frame update, basic
+   non-blank-framebuffer sanity check). `make test-emulator` skips
+   cleanly when the env var isn't set — not runnable in hosted CI.
 
 Exit criterion: `vncviewer amiga-host:5900` shows a live Workbench.
 
@@ -320,5 +326,16 @@ that exists).
 4. License for this repo: not yet chosen (p96-experiment uses Apache-2.0 +
    CC-BY notice for SDK-derived headers; the NOTICE here already covers the
    headers). Decide before first public release.
-5. amiberry guest-listener specifics: confirm bsdsocket emulation exposes a
-   guest listening socket on the host loopback (expected; verify in P1.4).
+5. ~~amiberry guest-listener specifics: confirm bsdsocket emulation exposes
+   a guest listening socket on the host loopback~~ **Resolved**: confirmed
+   live, repeatedly — RFB port 5900 and a serial-to-TCP debug port were
+   both reached directly from the host with zero guest-side network
+   config, via `bsdsocket_emu=true`. That setting is also the answer to
+   "which TCP stack" for the test harness: amiberry's own built-in
+   bsdsocket emulation, not a real guest-installed stack.
+6. P1.4 test-harness base image: no OS/Kickstart HDF (nor either P96 test
+   config — free 2.1b or the licensed iComp 3.x) can be committed to the
+   repo for licensing reasons, so a CI-runnable harness with a committed
+   base image is off the table for now. P1.4 is scoped down to a
+   local-only script (developer's own `.uae` config via env var, never in
+   git) — see issue #4 and `tests/emulator/README.md`.

@@ -26,7 +26,7 @@ DOCKER      ?= docker
 DOCKER_USER := --user "$(shell id -u):$(shell id -g)"
 AMIGA_GCC_IMAGE ?= stefanreinauer/amiga-gcc:latest
 
-.PHONY: all test card card-docker clean
+.PHONY: all test test-emulator card card-docker clean
 
 all: test
 
@@ -41,6 +41,12 @@ test: | $(BUILD)
 	$(BUILD)/test_rfb
 	$(BUILD)/test_session
 	python3 tests/host/loopback_test.py $(BUILD)/loopback_server
+
+# --- Local-only amiberry integration test (P1.4, issue #4) ---
+# Needs a developer-local amiberry install + .uae config (AMIRFB_TEST_CONFIG);
+# skips cleanly (exit 0) when unset. See tests/emulator/README.md.
+test-emulator:
+	python3 tests/emulator/run_emulator_test.py
 
 # --- m68k: build the real amirfb.card AUTOINIT library ---
 # Links in the portable RFB core + the server task: the server process
