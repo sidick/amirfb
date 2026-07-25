@@ -5,3 +5,13 @@ If EXISTS Source:build/amirfb.card
   Copy >NIL: Source:build/amirfb.card LIBS:Picasso96/amirfb.card
   Echo "amirfb: installed fresh amirfb.card from Source:build"
 EndIf
+
+; Opt-in post-boot diagnostic: only runs if the flag file exists (host
+; drops/removes it directly via the directory-backed hard drive). Waits
+; for the desktop to settle, then dumps open-screen state to a
+; host-readable file -- deterministic, no dependency on Workbench/
+; Intuition being interactively reachable (see docs/p1.4-workbench-on-board.md).
+If EXISTS Source:build/out/diag-screens.flag
+  Wait 10
+  Source:build/screens >Source:build/out/screens.txt
+EndIf
