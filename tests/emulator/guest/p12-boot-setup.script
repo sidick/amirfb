@@ -1,0 +1,9 @@
+; P1.2 boot-integration test: install amirfb.card + our monitor icon into
+; DEVS:Monitors (auto-loaded by LoadMonDrvs at Startup-Sequence time) plus
+; a Picasso96Settings file, so the *next reboot* exercises the real boot
+; ordering rather than a manual mid-session monitor invocation. Idempotent.
+Copy >NIL: Source:build/amirfb.card LIBS:Picasso96/
+Copy >NIL: Source:build/out/AmiRFBMon DEVS:Monitors/
+Copy >NIL: Source:build/out/AmiRFBMon.info DEVS:Monitors/
+Copy >NIL: Source:build/out/Picasso96Settings DEVS:Picasso96Settings
+Echo "amirfb.card + AmiRFBMon (in DEVS:Monitors) + Picasso96Settings staged; reboot to take effect"
