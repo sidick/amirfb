@@ -858,6 +858,31 @@ static void on_key(void *ctx, int down, uint32_t keysym)
     }
 }
 
+/* VNC Authentication's challenge just needs to never repeat within this
+ * process's lifetime (replay prevention) -- it doesn't need to be
+ * cryptographically unpredictable, since the scheme's own security
+ * ceiling is already a password-derived 56-bit DES key (see rfb_session.h's
+ * fill_random doc comment). A monotonic counter guarantees the first
+ * property; FindTask()/a stack address add some per-boot variation on
+ * top, all fed through a simple LCG to spread across the buffer -- no
+ * new library opens needed for any of it. */
+static ULONG g_random_counter;
+
+static void amirfb_fill_random(void *ctx, uint8_t *buf, size_t len)
+{
+    ULONG seed;
+    size_t i;
+
+    (void)ctx;
+    g_random_counter++;
+    seed = g_random_counter ^ (ULONG)FindTask(NULL) ^ (ULONG)&seed;
+
+    for (i = 0; i < len; i++) {
+        seed = seed * 1103515245UL + 12345UL;
+        buf[i] = (uint8_t)(seed >> 16);
+    }
+}
+
 static void serve_connection(int fd)
 {
     struct conn c;
@@ -873,6 +898,10 @@ static void serve_connection(int fd)
     rfb_pixfmt_r5g6b5(&cfg.pixfmt);
     cfg.name     = "AmiRFB";
     cfg.name_len = 6;
+    /* Empty means "not configured" -- rfb_session.c's has_password()
+     * treats NULL and "" identically, so passing this unconditionally
+     * (rather than NULL-if-empty) is fine. */
+    cfg.password = g_amirfb_password;
 
     memset(&ops, 0, sizeof(ops));
     ops.write               = sock_write;
@@ -881,6 +910,7 @@ static void serve_connection(int fd)
     ops.on_set_pixel_format = on_set_pixel_format;
     ops.on_key              = on_key;
     ops.on_encodings        = on_encodings;
+    ops.fill_random         = amirfb_fill_random;
 
     g_last_buttons = 0;
     memset(g_held_keys, 0, sizeof(g_held_keys));

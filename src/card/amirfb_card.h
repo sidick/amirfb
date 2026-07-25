@@ -26,4 +26,17 @@
  * MAXMEM budget example for this exact resolution/depth. */
 #define AMIRFB_ARENA_SIZE ((ULONG)2 * 1024 * 1024)
 
+/* VNC Authentication password (issue #14), read from the monitor icon's
+ * PASSWORD= tooltype by InitCard; empty means "not configured" (RFB
+ * server offers no-auth None only, unchanged from before this existed).
+ * A real config-file mechanism is planned (Phase 4 prefs work) -- this
+ * is the interim, no-new-plumbing source since the driver already reads
+ * ToolTypes here for board config. Defined in amirfb_card.c, read by the
+ * RFB server task (same resident data segment, no IPC needed). 8 bytes
+ * is VNC Authentication's own real limit (DES key length); a few extra
+ * are just slack for a slightly-too-long tooltype value to truncate
+ * into rather than overflow. */
+#define AMIRFB_PASSWORD_MAXLEN 32
+extern char g_amirfb_password[AMIRFB_PASSWORD_MAXLEN + 1];
+
 #endif /* AMIRFB_CARD_H */

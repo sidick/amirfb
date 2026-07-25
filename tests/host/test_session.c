@@ -7,6 +7,7 @@
 
 #include "../../src/rfb/rfb_proto.h"
 #include "../../src/rfb/rfb_session.h"
+#include "../../src/rfb/rfb_des.h"
 
 static int failures;
 
@@ -79,9 +80,20 @@ static void sink_encodings(void *ctx, const int32_t *encs, size_t n)
     memcpy(sink.last_encs, encs, n * sizeof(*encs));
 }
 
+/* Deterministic stand-in for real randomness: fine for tests, where the
+ * whole point is computing the expected DES response independently and
+ * checking the session matches it, not exercising real entropy. */
+static void sink_fill_random(void *ctx, uint8_t *buf, size_t len)
+{
+    size_t i;
+    (void)ctx;
+    for (i = 0; i < len; i++)
+        buf[i] = (uint8_t)(0xA0 + i);
+}
+
 static const rfb_session_ops OPS = {
     sink_write, sink_update, sink_key, sink_pointer,
-    sink_pixfmt, sink_encodings
+    sink_pixfmt, sink_encodings, sink_fill_random
 };
 
 static void cfg_800x600(rfb_session_cfg *cfg)
@@ -308,6 +320,147 @@ static void test_bad_inputs(void)
     CHECK(rfb_session_input(&s, &b, 1) == -1);
 }
 
+/* Matches sink_fill_random's fixed 0xA0.. pattern and rfb_des.c's own
+ * password->key derivation, so tests can independently compute the
+ * "correct" response for a given password rather than needing the
+ * session to tell them what it expects. */
+static void compute_vnc_auth_response(const char *password, uint8_t response[16])
+{
+    uint8_t key[8], challenge[16];
+    rfb_des_ctx ctx;
+    size_t i;
+
+    for (i = 0; i < 16; i++)
+        challenge[i] = (uint8_t)(0xA0 + i);
+    memset(key, 0, sizeof(key));
+    for (i = 0; i < 8 && password[i] != '\0'; i++)
+        key[i] = (uint8_t)password[i];
+
+    rfb_des_setkey(&ctx, key, RFB_DES_ENCRYPT);
+    rfb_des_crypt(&ctx, challenge, response);
+    rfb_des_crypt(&ctx, challenge + 8, response + 8);
+}
+
+static void cfg_800x600_with_password(rfb_session_cfg *cfg, const char *password)
+{
+    cfg_800x600(cfg);
+    cfg->password = password;
+}
+
+static void test_vnc_auth_success_38(void)
+{
+    rfb_session s;
+    rfb_session_cfg cfg;
+    uint8_t msg[20];
+    uint8_t expect_challenge[16], expect_response[16];
+    size_t i;
+
+    for (i = 0; i < 16; i++)
+        expect_challenge[i] = (uint8_t)(0xA0 + i);
+
+    reset_sink();
+    cfg_800x600_with_password(&cfg, "secret");
+    CHECK(rfb_session_start(&s, &cfg, &OPS, NULL) == 0);
+
+    sink.outlen = 0;
+    CHECK(rfb_session_input(&s, (const uint8_t *)"RFB 003.008\n", 12) == 0);
+    CHECK(sink.outlen == 2);
+    CHECK(sink.out[0] == 1 && sink.out[1] == RFB_SEC_VNC_AUTH);
+
+    sink.outlen = 0;
+    msg[0] = RFB_SEC_VNC_AUTH;
+    CHECK(rfb_session_input(&s, msg, 1) == 0);
+    CHECK(sink.outlen == 16);
+    CHECK(memcmp(sink.out, expect_challenge, 16) == 0);
+
+    compute_vnc_auth_response("secret", expect_response);
+    sink.outlen = 0;
+    CHECK(rfb_session_input(&s, expect_response, 16) == 0);
+    CHECK(sink.outlen == 4);
+    CHECK(rfb_get_u32(sink.out) == RFB_SEC_RESULT_OK);
+    CHECK(!rfb_session_established(&s));   /* still need ClientInit */
+
+    sink.outlen = 0;
+    msg[0] = 1;                            /* ClientInit: shared */
+    CHECK(rfb_session_input(&s, msg, 1) == 0);
+    CHECK(rfb_session_established(&s));
+    CHECK(sink.outlen == RFB_SERVER_INIT_FIXED_LEN + 6);
+}
+
+static void test_vnc_auth_wrong_password_38(void)
+{
+    rfb_session s;
+    rfb_session_cfg cfg;
+    uint8_t msg[1];
+    uint8_t wrong_response[16];
+
+    reset_sink();
+    cfg_800x600_with_password(&cfg, "secret");
+    CHECK(rfb_session_start(&s, &cfg, &OPS, NULL) == 0);
+    CHECK(rfb_session_input(&s, (const uint8_t *)"RFB 003.008\n", 12) == 0);
+    msg[0] = RFB_SEC_VNC_AUTH;
+    CHECK(rfb_session_input(&s, msg, 1) == 0);
+
+    compute_vnc_auth_response("not-the-password", wrong_response);
+    sink.outlen = 0;
+    CHECK(rfb_session_input(&s, wrong_response, 16) == -1);
+    /* 4-byte FAILED result + 4-byte zero reason-length (3.8 owes both). */
+    CHECK(sink.outlen == 8);
+    CHECK(rfb_get_u32(sink.out) == RFB_SEC_RESULT_FAILED);
+    CHECK(rfb_get_u32(sink.out + 4) == 0);
+    CHECK(!rfb_session_established(&s));
+}
+
+static void test_vnc_auth_33(void)
+{
+    rfb_session s;
+    rfb_session_cfg cfg;
+    uint8_t response[16];
+    uint8_t expect_challenge[16];
+    size_t i;
+
+    for (i = 0; i < 16; i++)
+        expect_challenge[i] = (uint8_t)(0xA0 + i);
+
+    reset_sink();
+    cfg_800x600_with_password(&cfg, "secret");
+    CHECK(rfb_session_start(&s, &cfg, &OPS, NULL) == 0);
+
+    sink.outlen = 0;
+    CHECK(rfb_session_input(&s, (const uint8_t *)"RFB 003.003\n", 12) == 0);
+    CHECK(sink.outlen == 4 + 16);           /* forced type + challenge */
+    CHECK(rfb_get_u32(sink.out) == RFB_SEC_VNC_AUTH);
+    CHECK(memcmp(sink.out + 4, expect_challenge, 16) == 0);
+
+    compute_vnc_auth_response("secret", response);
+    sink.outlen = 0;
+    CHECK(rfb_session_input(&s, response, 16) == 0);
+    CHECK(sink.outlen == 4);                /* 3.3 auth still gets a result */
+    CHECK(rfb_get_u32(sink.out) == RFB_SEC_RESULT_OK);
+
+    {
+        uint8_t b = 0;
+        CHECK(rfb_session_input(&s, &b, 1) == 0);
+        CHECK(rfb_session_established(&s));
+    }
+}
+
+static void test_no_password_means_none_only(void)
+{
+    /* Regression check: the zero-initialised default (password == NULL)
+     * must behave exactly as it did before this field existed. */
+    rfb_session s;
+    rfb_session_cfg cfg;
+
+    reset_sink();
+    cfg_800x600(&cfg);
+    CHECK(cfg.password == NULL);
+    CHECK(rfb_session_start(&s, &cfg, &OPS, NULL) == 0);
+    sink.outlen = 0;
+    CHECK(rfb_session_input(&s, (const uint8_t *)"RFB 003.008\n", 12) == 0);
+    CHECK(sink.out[1] == RFB_SEC_NONE);
+}
+
 int main(void)
 {
     test_handshake_38(0);
@@ -316,6 +469,10 @@ int main(void)
     test_handshake_37();
     test_apple_389_treated_as_38();
     test_bad_inputs();
+    test_vnc_auth_success_38();
+    test_vnc_auth_wrong_password_38();
+    test_vnc_auth_33();
+    test_no_password_means_none_only();
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

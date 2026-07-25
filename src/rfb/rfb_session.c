@@ -2,10 +2,12 @@
 
 #include "rfb_session.h"
 #include "rfb_proto.h"
+#include "rfb_des.h"
 
 enum {
     ST_WAIT_VERSION,
     ST_WAIT_SEC_CHOICE,     /* 3.7/3.8 only */
+    ST_WAIT_AUTH_RESPONSE,  /* VNC Authentication challenge outstanding */
     ST_WAIT_CLIENT_INIT,
     ST_MSG_HEADER,          /* collecting the fixed part of a message */
     ST_MSG_ENCODINGS,       /* draining SetEncodings entries */
@@ -77,6 +79,46 @@ static int send_server_init(rfb_session *s)
     return 0;
 }
 
+static int has_password(const rfb_session *s)
+{
+    return s->cfg.password && s->cfg.password[0] != '\0';
+}
+
+/* First 8 bytes of the password become the DES key verbatim (zero-padded
+ * if shorter) -- rfb_des.c's bytebit[] patch is what applies the classic
+ * "VNC reverses each key byte's bits" behaviour, so no separate
+ * reversal step belongs here. Stops at the password's NUL rather than
+ * reading past it even when shorter than 8 bytes. */
+static void password_to_key(const char *password, uint8_t key[8])
+{
+    size_t i;
+    int ended = 0;
+
+    for (i = 0; i < 8; i++) {
+        if (!ended && password && password[i] != '\0') {
+            key[i] = (uint8_t)password[i];
+        } else {
+            key[i] = 0;
+            ended = 1;
+        }
+    }
+}
+
+/* Sends the 16-byte random challenge and waits for the client's DES
+ * response. Common to both the 3.3 (server-dictated) and 3.7/3.8
+ * (client-chosen) paths once VNC Authentication is the security type in
+ * play. */
+static int start_vnc_auth(rfb_session *s)
+{
+    s->ops->fill_random(s->ctx, s->auth_challenge, 16);
+    if (sess_write(s, s->auth_challenge, 16) < 0)
+        return -1;
+    s->state = ST_WAIT_AUTH_RESPONSE;
+    s->inlen = 0;
+    s->need = 16;
+    return 0;
+}
+
 static int handle_version(rfb_session *s)
 {
     uint8_t out[4];
@@ -88,32 +130,40 @@ static int handle_version(rfb_session *s)
     }
 
     if (s->version == RFB_VER_3_3) {
-        /* Server dictates the security type: u32, no reply, no result. */
-        rfb_put_u32(out, RFB_SEC_NONE);
+        /* Server dictates the security type: u32, no reply (except VNC
+         * Authentication's own challenge/response, started below). */
+        rfb_put_u32(out, has_password(s) ? RFB_SEC_VNC_AUTH : RFB_SEC_NONE);
         if (sess_write(s, out, 4) < 0)
             return -1;
+        s->inlen = 0;
+        if (has_password(s))
+            return start_vnc_auth(s);
         s->state = ST_WAIT_CLIENT_INIT;
         s->need = 1;
-    } else {
-        /* 3.7/3.8: list of security types, client picks one. */
-        out[0] = 1;
-        out[1] = RFB_SEC_NONE;
-        if (sess_write(s, out, 2) < 0)
-            return -1;
-        s->state = ST_WAIT_SEC_CHOICE;
-        s->need = 1;
+        return 0;
     }
+
+    /* 3.7/3.8: list of security types, client picks one. Only ever one
+     * entry -- None or VNC Authentication, never both -- so there's no
+     * partial-auth ambiguity to negotiate. */
+    out[0] = 1;
+    out[1] = has_password(s) ? RFB_SEC_VNC_AUTH : RFB_SEC_NONE;
+    if (sess_write(s, out, 2) < 0)
+        return -1;
+    s->state = ST_WAIT_SEC_CHOICE;
     s->inlen = 0;
+    s->need = 1;
     return 0;
 }
 
 static int handle_sec_choice(rfb_session *s)
 {
     uint8_t out[4];
+    uint8_t expected = (uint8_t)(has_password(s) ? RFB_SEC_VNC_AUTH : RFB_SEC_NONE);
 
-    if (s->inbuf[0] != RFB_SEC_NONE) {
-        /* Only None is offered, so any other choice is a protocol error.
-         * 3.8 owes the client a failure result; 3.7 just closes. */
+    if (s->inbuf[0] != expected) {
+        /* Only one type was offered, so any other choice is a protocol
+         * error. 3.8 owes the client a failure result; 3.7 just closes. */
         if (s->version == RFB_VER_3_8) {
             rfb_put_u32(out, RFB_SEC_RESULT_FAILED);
             sess_write(s, out, 4);
@@ -122,12 +172,56 @@ static int handle_sec_choice(rfb_session *s)
         return -1;
     }
 
+    s->inlen = 0;
+    if (has_password(s))
+        return start_vnc_auth(s);
+
     /* 3.8 sends SecurityResult even for None; 3.7 does not. */
     if (s->version == RFB_VER_3_8) {
         rfb_put_u32(out, RFB_SEC_RESULT_OK);
         if (sess_write(s, out, 4) < 0)
             return -1;
     }
+    s->state = ST_WAIT_CLIENT_INIT;
+    s->need = 1;
+    return 0;
+}
+
+/* VNC Authentication's challenge/response (RFC 6143 SS7.2.2): the server
+ * encrypts its own copy of the challenge with the password-derived key
+ * and compares against what the client sent back -- both sides always
+ * run DES in the *encrypt* direction (there's no decrypt step; proving
+ * knowledge of the password just means computing the same ciphertext).
+ * SecurityResult is sent for every protocol version here (unlike None's
+ * 3.3/3.7 shortcut), since this is the only way the client learns
+ * whether its password was accepted. */
+static int handle_auth_response(rfb_session *s)
+{
+    uint8_t key[8], expect[16], out[4];
+    rfb_des_ctx ctx;
+    int ok;
+
+    password_to_key(s->cfg.password, key);
+    rfb_des_setkey(&ctx, key, RFB_DES_ENCRYPT);
+    rfb_des_crypt(&ctx, s->auth_challenge, expect);
+    rfb_des_crypt(&ctx, s->auth_challenge + 8, expect + 8);
+
+    ok = (memcmp(s->inbuf, expect, 16) == 0);
+
+    rfb_put_u32(out, ok ? RFB_SEC_RESULT_OK : RFB_SEC_RESULT_FAILED);
+    if (sess_write(s, out, 4) < 0)
+        return -1;
+
+    if (!ok) {
+        if (s->version == RFB_VER_3_8) {
+            /* Reason-length only; an empty reason string is fine. */
+            uint8_t zero_len[4] = { 0, 0, 0, 0 };
+            sess_write(s, zero_len, 4);
+        }
+        s->state = ST_DEAD;
+        return -1;
+    }
+
     s->state = ST_WAIT_CLIENT_INIT;
     s->inlen = 0;
     s->need = 1;
@@ -254,6 +348,10 @@ int rfb_session_input(rfb_session *s, const uint8_t *data, size_t len)
             break;
         case ST_WAIT_SEC_CHOICE:
             if (handle_sec_choice(s) < 0)
+                return -1;
+            break;
+        case ST_WAIT_AUTH_RESPONSE:
+            if (handle_auth_response(s) < 0)
                 return -1;
             break;
         case ST_WAIT_CLIENT_INIT:

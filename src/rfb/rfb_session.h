@@ -37,6 +37,13 @@ typedef struct rfb_session_ops {
     void (*on_pointer)(void *ctx, uint8_t buttons, uint16_t x, uint16_t y);
     void (*on_set_pixel_format)(void *ctx, const rfb_pixfmt *pf);
     void (*on_encodings)(void *ctx, const int32_t *encodings, size_t count);
+
+    /* Required only if cfg->password is set (VNC Authentication offered):
+     * fill buf[0..len) with bytes suitable for an auth challenge. Doesn't
+     * need to be cryptographically secure -- VNC Authentication's own
+     * ceiling is a password-derived 56-bit DES key -- just not trivially
+     * predictable/replayable across connections. */
+    void (*fill_random)(void *ctx, uint8_t *buf, size_t len);
 } rfb_session_ops;
 
 typedef struct rfb_session_cfg {
@@ -44,6 +51,13 @@ typedef struct rfb_session_cfg {
     rfb_pixfmt pixfmt;          /* server-native format for ServerInit */
     const char *name;           /* desktop name; must outlive the session */
     size_t name_len;
+
+    /* NUL-terminated; NULL or "" means "no password configured" -- only
+     * None is offered, exactly like before this field existed. Otherwise
+     * VNC Authentication (RFC 6143 SS7.2.2) is offered instead of None
+     * (never both): only the first 8 bytes matter (DES key length),
+     * zero-padded if shorter. Must outlive the session. */
+    const char *password;
 } rfb_session_cfg;
 
 typedef struct rfb_session {
@@ -64,6 +78,7 @@ typedef struct rfb_session {
     size_t need;
     uint32_t enc_remaining;     /* SetEncodings entries still to consume */
     uint32_t skip_remaining;    /* ClientCutText payload bytes to discard */
+    uint8_t auth_challenge[16]; /* only valid once VNC Auth challenge sent */
 } rfb_session;
 
 /* Initialise and send the ProtocolVersion greeting.

@@ -100,6 +100,8 @@
 struct ExecBase  *SysBase;
 struct DosLibrary *DOSBase;
 
+char g_amirfb_password[AMIRFB_PASSWORD_MAXLEN + 1];
+
 /* ---- identity ---------------------------------------------------------- */
 
 static const char LibName[]     = "amirfb.card";
@@ -643,10 +645,41 @@ static void AmirfbDrawLine(struct BoardInfo *bi __asm("a0"),
                               (WORD)(2 * span + 1), (WORD)(2 * span + 1));
 }
 
+/* "PASSWORD=" prefix match + copy, truncating to fit -- no strncmp/strlen
+ * under -nostdlib (see libc_compat.c), so a small self-contained scan
+ * instead of pulling those in for one caller. */
+static void amirfb_parse_password_tooltype(STRPTR *toolTypes)
+{
+    static const char prefix[] = "PASSWORD=";
+    int i;
+
+    g_amirfb_password[0] = '\0';
+    if (!toolTypes)
+        return;
+
+    for (i = 0; toolTypes[i]; i++) {
+        STRPTR tt = toolTypes[i];
+        int j, k;
+
+        for (j = 0; prefix[j]; j++) {
+            if (tt[j] != prefix[j])
+                break;
+        }
+        if (prefix[j] != '\0')
+            continue;   /* this tooltype doesn't start with PASSWORD= */
+
+        for (k = 0; tt[j + k] && k < AMIRFB_PASSWORD_MAXLEN; k++)
+            g_amirfb_password[k] = tt[j + k];
+        g_amirfb_password[k] = '\0';
+        return;
+    }
+}
+
 /* ---- InitCard ------------------------------------------------------------
  * a1 = ToolTypes: a NULL-terminated STRPTR array (icon do_ToolTypes format;
- * confirmed against PiccoloSD64.card.asm's DACHACK scan loop). Phase 1
- * ignores them -- MAXMEM/MAXDEPTH tooltype parsing is Phase 3 (issue #12).
+ * confirmed against PiccoloSD64.card.asm's DACHACK scan loop). MAXMEM/
+ * MAXDEPTH tooltype parsing is Phase 3 (issue #12); PASSWORD (issue #14)
+ * is read here already since VNC Authentication landed first.
  */
 static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
                      STRPTR *toolTypes __asm("a1"),
@@ -654,7 +687,9 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
 {
     int i;
 
-    (void)toolTypes; (void)base;
+    amirfb_parse_password_tooltype(toolTypes);
+
+    (void)base;
 
     KPrintF((CONST_STRPTR)"amirfb: InitCard entry\n");
 
