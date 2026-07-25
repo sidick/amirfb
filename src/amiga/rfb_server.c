@@ -89,7 +89,7 @@ static void on_update_request(void *ctx, int incremental, uint16_t x,
                                AMIRFB_FIXED_HEIGHT, RFB_ENC_RAW);
     if (sock_write(c, hdr, n) < 0)
         return;
-    sock_write(c, g_framebuffer, AMIRFB_ARENA_SIZE);
+    sock_write(c, g_framebuffer, AMIRFB_FRAMEBUFFER_SIZE);
 }
 
 static void serve_connection(int fd)

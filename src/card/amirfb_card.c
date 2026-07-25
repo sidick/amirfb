@@ -48,10 +48,24 @@
  * ModeList reports "amirfb.card: 800x600 16 bit HiColor RGB"; the mode's
  * ModeNotAvailable() is 0 (available, versus 8192 on the old
  * auto-placeholder); and a screen opens successfully at 800x600 via both
- * plain Intuition OpenScreenTagList and p96OpenScreenTags. Phase 1's
- * "a VNC client shows Workbench" exit criterion is now reachable from the
- * card-driver side -- remaining Phase 1 work is the server task (P1.3)
- * and amiberry test config (P1.4), not anything in this file.
+ * plain Intuition OpenScreenTagList and p96OpenScreenTags.
+ *
+ * RESOLVED (2026-07-25): a screen opened fine but its bitmap wasn't
+ * actually on our board (p96GetBitMapAttr(P96BMA_ISONBOARD) read 0,
+ * pixel address outside our arena entirely) -- P96's bitmap allocator
+ * had zero slack in a MemorySize sized to exactly one framebuffer and
+ * silently fell back to system RAM. AMIRFB_ARENA_SIZE is now a real 2MB
+ * (matching the proposal's own MAXMEM example for this resolution/depth),
+ * decoupled from AMIRFB_FRAMEBUFFER_SIZE (the exact bytes the RFB server
+ * sends). Verified live end-to-end: real graphics (p96RectFill colour
+ * bands) drawn into a screen on our board's actual VRAM, read back
+ * byte-exact over a live RFB connection -- ISONBOARD=1, BOARDMEMBASE ==
+ * bi->MemoryBase exactly (the single bitmap lands at arena offset 0, no
+ * further offset math needed for Phase 1's one-screen assumption).
+ *
+ * Phase 1's "a VNC client shows real rendered content" goal is now fully
+ * demonstrated end-to-end. Remaining Phase 1 work is P1.4 (formalize the
+ * amiberry test harness), not anything in this file.
  */
 
 #include <exec/types.h>
@@ -61,6 +75,7 @@
 #include <exec/memory.h>
 #include <proto/exec.h>
 #include <proto/dos.h>
+#include <dos/dos.h>
 #include <dos/dosextens.h>
 #include <dos/dostags.h>
 
