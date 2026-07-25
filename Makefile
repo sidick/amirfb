@@ -56,7 +56,7 @@ card: | $(BUILD)
 	$(M68K_CC) $(LIBLDFLAGS) -Iinclude/p96sdk -o $(BUILD)/amirfb.card \
 		$(BUILD)/libstart.o $(BUILD)/amirfb_card.o $(BUILD)/rfb_server.o \
 		$(BUILD)/rfb_pixfmt.o $(BUILD)/rfb_encode.o $(BUILD)/rfb_session.o \
-		$(BUILD)/libc_compat.o
+		$(BUILD)/libc_compat.o -ldebug
 
 # --- Same, via the pinned Docker toolchain (no local install needed) ---
 card-docker:

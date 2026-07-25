@@ -78,6 +78,7 @@
 #include <dos/dos.h>
 #include <dos/dosextens.h>
 #include <dos/dostags.h>
+#include <clib/debug_protos.h>
 
 #include <boardinfo.h>
 
@@ -136,6 +137,7 @@ static BOOL AmirfbRegisterResolution(struct BoardInfo *bi)
     if (!res || !mi) {
         if (res) FreeMem(res, sizeof(struct LibResolution));
         if (mi)  FreeMem(mi, sizeof(struct ModeInfo));
+        KPrintF((CONST_STRPTR)"amirfb: AmirfbRegisterResolution: AllocMem failed\n");
         return FALSE;
     }
 
@@ -192,8 +194,11 @@ static BOOL FindCard(struct BoardInfo *bi __asm("a0"),
      * that requirement cleanly (FindCard returns FALSE) is correct: a
      * machine without it does not meet our floor. */
     arena = AllocMem(AMIRFB_ARENA_SIZE, MEMF_FAST | MEMF_CLEAR);
-    if (!arena)
+    if (!arena) {
+        KPrintF((CONST_STRPTR)"amirfb: FindCard: AllocMem(%ld) failed\n",
+                (LONG)AMIRFB_ARENA_SIZE);
         return FALSE;
+    }
 
     bi->MemoryBase   = (UBYTE *)arena;
     bi->MemoryIOBase = (UBYTE *)arena;  /* no secondary/banked aperture */
@@ -483,6 +488,8 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
 
     (void)toolTypes; (void)base;
 
+    KPrintF((CONST_STRPTR)"amirfb: InitCard entry\n");
+
     bi->BoardName             = (char *)LibName;
     /* Unregistered with iComp; BT_Prototype7 is the SDK's designated
      * placeholder for a driver without an assigned permanent BTYPE. */
@@ -564,7 +571,8 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
      * verification note atop this file. A failed allocation here is not
      * fatal to the board existing, just to it being useful; degrade
      * rather than fail InitCard outright. */
-    AmirfbRegisterResolution(bi);
+    if (!AmirfbRegisterResolution(bi))
+        KPrintF((CONST_STRPTR)"amirfb: InitCard: no usable mode registered\n");
 
     /* P1.3: spawn the RFB server process (docs/proposal.md "Execution
      * model" -- card hooks/InitCard never touch the network themselves;
@@ -574,6 +582,8 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
     if (!DOSBase)
         DOSBase = (struct DosLibrary *)OpenLibrary((STRPTR)"dos.library", 37);
     if (DOSBase) {
+        struct Process *server;
+
         AmirfbServerSetFramebuffer(bi->MemoryBase);
         /* NP_WindowPtr/NP_ConsoleTask default to "same as parent" -- and
          * the parent here is whatever boot-time process is running
@@ -585,13 +595,17 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
          * inheritance. NP_WindowPtr=-1 is the standard AmigaDOS idiom for
          * a headless background task: no DOS error requesters, no window
          * association at all. */
-        CreateNewProcTags(
+        server = (struct Process *)CreateNewProcTags(
             NP_Entry,     (ULONG)AmirfbServerTask,
             NP_Name,      (ULONG)"AmiRFB Server",
             NP_Priority,  0,
             NP_StackSize, 8192,
             NP_WindowPtr, (ULONG)-1,
             TAG_DONE);
+        if (!server)
+            KPrintF((CONST_STRPTR)"amirfb: InitCard: CreateNewProcTags failed, no RFB server\n");
+    } else {
+        KPrintF((CONST_STRPTR)"amirfb: InitCard: dos.library open failed, no RFB server\n");
     }
 
     return TRUE;

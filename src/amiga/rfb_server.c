@@ -17,6 +17,7 @@
 #include <proto/exec.h>
 #include <proto/dos.h>
 #include <proto/socket.h>
+#include <clib/debug_protos.h>
 
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -113,8 +114,11 @@ static void serve_connection(int fd)
     ops.on_update_request = on_update_request;
 
     c.fd = fd;
-    if (rfb_session_start(&sess, &cfg, &ops, &c) < 0)
+    if (rfb_session_start(&sess, &cfg, &ops, &c) < 0) {
+        KPrintF((CONST_STRPTR)"amirfb: serve_connection: rfb_session_start failed, fd=%ld\n",
+                (LONG)fd);
         return;
+    }
 
     while ((n = recv(fd, (char *)buf, sizeof(buf), 0)) > 0)
         if (rfb_session_input(&sess, buf, (size_t)n) < 0)
@@ -133,12 +137,16 @@ void AmirfbServerTask(void)
         if (!SocketBase)
             Delay(50);   /* 1 second (50 ticks) */
     }
-    if (!SocketBase)
+    if (!SocketBase) {
+        KPrintF((CONST_STRPTR)"amirfb: AmirfbServerTask: bsdsocket.library never opened\n");
         return;          /* no TCP/IP stack ever came up -- give up quietly */
+    }
 
     lfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (lfd < 0)
+    if (lfd < 0) {
+        KPrintF((CONST_STRPTR)"amirfb: AmirfbServerTask: socket() failed\n");
         goto done;
+    }
 
     setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, (char *)&one, sizeof(one));
 
@@ -147,16 +155,28 @@ void AmirfbServerTask(void)
     addr.sin_addr.s_addr = INADDR_ANY;
     addr.sin_port        = htons(AMIRFB_RFB_PORT);
 
-    if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
+    if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        KPrintF((CONST_STRPTR)"amirfb: AmirfbServerTask: bind() port %ld failed\n",
+                (LONG)AMIRFB_RFB_PORT);
         goto done;
-    if (listen(lfd, 1) < 0)
+    }
+    if (listen(lfd, 1) < 0) {
+        KPrintF((CONST_STRPTR)"amirfb: AmirfbServerTask: listen() failed\n");
         goto done;
+    }
+
+    KPrintF((CONST_STRPTR)"amirfb: AmirfbServerTask: listening on port %ld\n",
+            (LONG)AMIRFB_RFB_PORT);
 
     for (;;) {
         int fd = accept(lfd, NULL, NULL);
         if (fd < 0)
             continue;
+        KPrintF((CONST_STRPTR)"amirfb: AmirfbServerTask: client connected, fd=%ld\n",
+                (LONG)fd);
         serve_connection(fd);
+        KPrintF((CONST_STRPTR)"amirfb: AmirfbServerTask: client disconnected, fd=%ld\n",
+                (LONG)fd);
         CloseSocket(fd);
     }
 
