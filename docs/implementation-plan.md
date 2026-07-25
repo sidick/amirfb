@@ -186,14 +186,15 @@ one VNC client shows Workbench. No acceleration mapping, no input.
    registered, openable 800×600 R5G6B5 mode. *(done — verified live: a
    screen opens successfully via both plain Intuition and
    p96OpenScreenTags; see docs/p1.2-mode-registration-findings.md)*
-3. **P1.3 Server process on Amiga**: per the proposal's execution model, the
-   driver spawns the server with CreateNewProc at init; the server owns
-   bsdsocket (sockets belong to the opening process), runs at priority
-   0/−1, and is written against the queue interface as if external. Phase 1
-   content is still simple — listener + P1.1 core + periodic full-frame
-   push from the shadow — but the process structure and queue interface are
-   laid down now so Phase 2 only swaps the "periodic full-frame" producer
-   for the real ring buffer.
+3. **P1.3 Server process on Amiga**: *(done — verified live, 2026-07-25;
+   see `src/amiga/rfb_server.c` and below)*. Per the proposal's execution
+   model, `InitCard` spawns the server via `CreateNewProcTags` (priority
+   0, `NP_WindowPtr=-1` since it's a headless background task — no DOS
+   error requesters); the server owns bsdsocket (opened in its own
+   process, per the model), listens on port 5900, and pushes a full-frame
+   Raw update on any `FramebufferUpdateRequest`. Phase 1 content is
+   deliberately simple (no dirty-region queue yet — Phase 2/issue #5
+   plugs a real producer into this same process/queue boundary).
    Boot integration uses the **stock P96 monitor binary** (decided — see
    §7): the user's monitor icon carries `BOARDTYPE=amirfb` plus our custom
    tooltypes (MAXMEM, MAXDEPTH, PORT, …), which the stock binary ignores
@@ -201,6 +202,36 @@ one VNC client shows Workbench. No acceleration mapping, no input.
    GetProgramName/GetProgramDir + icon.library; ENV:AmiRFB/ fallback).
    `p96boot.c` remains a reference for understanding the boot sequence, not
    something we ship.
+
+   **Verified live end-to-end**: booted the dev VM, connected a real
+   Python RFB client from the host to guest port 5900 over amiberry's
+   bsdsocket emulation, and completed the full protocol: RFB 3.8
+   handshake → SecurityResult OK → ServerInit (800×600, pixel format
+   decodes to exactly R5G6B5) → `FramebufferUpdateRequest` →
+   960,000-byte Raw update (== the full arena). The RFB core, the socket
+   bridge, and the process-spawn model all work together correctly on
+   real (emulated) hardware.
+
+   Two build/runtime bugs found and fixed along the way, worth noting for
+   future AUTOINIT-library-with-no-C-runtime work: (1) `-nostdlib` means
+   no `memcpy`/`memset` either — added `src/card/libc_compat.c`, linked
+   m68k-only; (2) `<proto/dos.h>`/`<proto/bsdsocket.h>` only
+   *extern-declare* `DOSBase`/`SocketBase` (expecting ixemul/libnix's
+   normal startup to define them) — since we have no such runtime, we
+   must provide the actual global definitions ourselves, exactly like
+   `SysBase`. A `SocketBase` **local variable** inside `AmirfbServerTask`
+   silently shadowed the real global the bsdsocket inline macros read,
+   producing a link-time "undefined reference" rather than a compile
+   error — moved to file scope.
+
+   One benign, non-blocking behaviour observed and worth documenting so
+   it isn't mistaken for a driver bug later: on some boots, Intuition
+   shows "attempting to reset the Workbench screen, please close: AmigaDOS,
+   Software Failure" — this is Workbench trying to update its screen mode
+   with a pending lock, unrelated to our networking code (confirmed live:
+   the RFB connection above completed successfully while this dialog was
+   still showing, and amiberry's own log shows our `socket`/`bind`/`listen`
+   calls succeeding cleanly before and independent of it).
 4. **P1.4 amiberry test config**: HDF with OS 3.2 + free P96 + stack;
    scripted boot; screenshot check via Python RFB client.
 

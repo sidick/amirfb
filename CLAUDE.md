@@ -39,6 +39,32 @@ don't relitigate) and `docs/implementation-plan.md` (phases, reused assets).
   and this driver is all networking. amiberry's bsdsocket emulation maps
   guest sockets to host sockets, so the guest RFB listener is reachable from
   the host directly. Interactive dev: the amiberry MCP tools.
+- **Guest hard drives are directory-backed and readable/writable directly
+  from the host** — check the `.uae` config's `uaehf0=dir,rw,...` line for
+  the host path (e.g. `/Users/simond/Documents/Amiberry/HardDrives/<name>`).
+  Prefer `cp`/`diff`/`ls` there over typing guest Shell commands for file
+  ops; only reboot (`reset_emulation`) when a library actually needs
+  reloading, since AmigaOS libraries load once and don't notice the file
+  changing under them.
+- **AUTOINIT libraries built with `-nostdlib` get nothing for free.**
+  `<proto/exec.h>`/`<proto/dos.h>`/`<proto/bsdsocket.h>` only
+  *extern-declare* `SysBase`/`DOSBase`/`SocketBase` (they expect
+  ixemul/libnix's normal startup to define and set them) — with no such
+  runtime, WE must provide the actual global definitions ourselves, and
+  they must be file-scope (a same-named local variable silently shadows
+  the global the library's inline call macros actually read, producing a
+  link-time "undefined reference", not a compile error). Likewise no
+  `memcpy`/`memset` — see `src/card/libc_compat.c`.
+- **A spawned background process needs `NP_WindowPtr=(ULONG)-1`.**
+  `CreateNewProcTags`'s `NP_WindowPtr`/`NP_ConsoleTask` default to "same as
+  parent" — and the parent is whatever boot-time context called
+  `InitCard`, not a real caller. Leaving this at default can associate the
+  spawned process with things it shouldn't be tied to.
+- **"Intuition attempting to reset the Workbench screen, please close:
+  AmigaDOS, Software Failure" is benign, not a driver bug** — Workbench
+  updating its screen mode with a pending lock, unrelated to our
+  networking. Confirmed live: the RFB server keeps working correctly
+  (accepts connections, serves full frames) while this dialog is showing.
 
 ## Build / test
 

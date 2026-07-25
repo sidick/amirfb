@@ -60,15 +60,26 @@
 #include <exec/execbase.h>
 #include <exec/memory.h>
 #include <proto/exec.h>
+#include <proto/dos.h>
+#include <dos/dosextens.h>
+#include <dos/dostags.h>
 
 #include <boardinfo.h>
 
 #include "amirfb_card.h"
+#include "../amiga/rfb_server.h"
 
-/* SysBase global consumed by the <proto/exec.h> inline call macros (set in
- * LibInit from the a6 exec passes at library-load time; see rtg_library.c
- * for the identical pattern). */
-struct ExecBase *SysBase;
+/* SysBase/DOSBase: consumed by the <proto/exec.h>/<proto/dos.h> inline
+ * call macros. Those headers only extern-declare the globals (expecting
+ * ixemul/libnix's normal startup code to define and set them); since we
+ * build with -nostdlib and no such runtime, WE must provide the actual
+ * definitions. SysBase is set in LibInit (see rtg_library.c for the
+ * identical pattern); DOSBase is opened once below in InitCard (needed
+ * there for CreateNewProcTags; the spawned server process's Delay()
+ * reuses it, since it shares this same resident data segment -- not a
+ * re-open). */
+struct ExecBase  *SysBase;
+struct DosLibrary *DOSBase;
 
 /* ---- identity ---------------------------------------------------------- */
 
@@ -539,6 +550,34 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
      * fatal to the board existing, just to it being useful; degrade
      * rather than fail InitCard outright. */
     AmirfbRegisterResolution(bi);
+
+    /* P1.3: spawn the RFB server process (docs/proposal.md "Execution
+     * model" -- card hooks/InitCard never touch the network themselves;
+     * everything from here on runs in this separate process). A failed
+     * spawn degrades the same way a failed resolution registration does:
+     * the board still exists, it just has nothing serving it. */
+    if (!DOSBase)
+        DOSBase = (struct DosLibrary *)OpenLibrary((STRPTR)"dos.library", 37);
+    if (DOSBase) {
+        AmirfbServerSetFramebuffer(bi->MemoryBase);
+        /* NP_WindowPtr/NP_ConsoleTask default to "same as parent" -- and
+         * the parent here is whatever boot-time process is running
+         * InitCard (the monitor-loading context), NOT a real caller of
+         * ours. Left at default, the server process inherits that
+         * context, which manifested live as Intuition refusing to reset
+         * the Workbench screen ("please close: AmigaDOS, Software
+         * Failure") because of a pending lock traced back to this
+         * inheritance. NP_WindowPtr=-1 is the standard AmigaDOS idiom for
+         * a headless background task: no DOS error requesters, no window
+         * association at all. */
+        CreateNewProcTags(
+            NP_Entry,     (ULONG)AmirfbServerTask,
+            NP_Name,      (ULONG)"AmiRFB Server",
+            NP_Priority,  0,
+            NP_StackSize, 8192,
+            NP_WindowPtr, (ULONG)-1,
+            TAG_DONE);
+    }
 
     return TRUE;
 }
