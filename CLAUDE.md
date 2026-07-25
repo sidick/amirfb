@@ -26,6 +26,15 @@ don't relitigate) and `docs/implementation-plan.md` (phases, reused assets).
   expected noise.
 - In card entry points called through the BoardInfo function table, a6 is
   NOT a library base; all per-board state hangs off `bi->CardData`.
+- **Card hooks never touch the network.** They run in the rendering task's
+  context (sometimes interrupt time, often under layer/Intuition locks):
+  enqueue an op record into the interrupt-safe single-writer ring buffer
+  (no Forbid), signal, return. All bsdsocket/encoding work lives in the
+  server process the driver spawns via CreateNewProc (pri 0/−1); the
+  producer never blocks — coalesce under pressure, degrade to a
+  full-screen-dirty flag. See proposal §Architecture/Execution model.
+- Prior art: Avnc (1999–2001) proved this architecture; study it before
+  card work (issue #25). We differ: tile-hashing instead of mandatory MMU.
 - **Emulator testing is amiberry only** — Copperline has no network support,
   and this driver is all networking. amiberry's bsdsocket emulation maps
   guest sockets to host sockets, so the guest RFB listener is reachable from

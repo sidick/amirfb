@@ -14,6 +14,17 @@ baseline). The two projects are complementary: AmiRFB runs under real/free
 P96 today, and later under the p96-experiment engine as a second test
 configuration, since both speak the same byte-exact BoardInfo contract.
 
+**Prior art (proposal update, 2026-07):** Denis Spach's **Avnc** (beta,
+1999–2001) proved this exact architecture on period hardware — a VNC server
+fed by a special P96 card driver reporting changed rectangles, with an
+MMU-based second stage for direct writes. It froze as a beta and its
+mandatory MMU tracking excluded 020/030 machines and emulators; we differ by
+making tile-hashing the portable answer (MMU optional later), a 68020 floor,
+and the emulated audience first. **Avnc's driver and documentation are
+required reading before Phase 1 card work** — it likely answers the
+free-P96 card-init questions that are our biggest Phase 1 risk (tracked as
+task P1.0).
+
 Deliverables (from the proposal, unchanged in scope):
 
 1. `amirfb.card` — virtual board: shadow framebuffer in fast RAM, dirty-op
@@ -136,20 +147,28 @@ Estimates from the proposal (total ~200–300h to 1.0).
 Goal: fixed 800×600×16 mode, shadow FB, Raw-encoding server, amiberry-hosted,
 one VNC client shows Workbench. No acceleration mapping, no input.
 
+0. **P1.0 Avnc study**: obtain Avnc (Aminet) and its documentation; read the
+   driver and note everything transferable — card-init sequence against
+   period P96, how its driver reported rectangles, what broke. Required
+   reading per the proposal before any card work.
 1. **P1.1 Portable RFB core**: handshake (3.8 + 3.3/3.7 fallback), security
    None, ServerInit, FramebufferUpdateRequest → full-frame Raw update.
-   Host-tested against a Python client on loopback. *(host-only; no Amiga
-   risk; do first)*
+   Host-tested against a Python client on loopback. *(done)*
 2. **P1.2 Card skeleton that P96 accepts**: `amirfb.card` exporting
    FindCard/InitCard; fast-RAM arena registered as board memory; one
    ModeInfo; SetSwitch/SetDacMode/etc. as no-ops sufficient for the free
    rtg.library to bring up a screen. Reference: PiccoloSD64.card.asm +
-   reference-boardinfo-abi.md. **This is the schedule risk; timebox and
-   probe early.** Validation: `p96-experiment`'s cardprobe/monprobe tools
-   run against our card.
-3. **P1.3 Server task on Amiga**: bsdsocket listener + the P1.1 core +
-   periodic full-frame push from the shadow FB. Monitor-driver icon to load
-   at boot (pattern: `p96boot.c`).
+   reference-boardinfo-abi.md + Avnc findings. **This is the schedule risk;
+   timebox and probe early.** Validation: `p96-experiment`'s
+   cardprobe/monprobe tools run against our card.
+3. **P1.3 Server process on Amiga**: per the proposal's execution model, the
+   driver spawns the server with CreateNewProc at init; the server owns
+   bsdsocket (sockets belong to the opening process), runs at priority
+   0/−1, and is written against the queue interface as if external. Phase 1
+   content is still simple — listener + P1.1 core + periodic full-frame
+   push from the shadow — but the process structure and queue interface are
+   laid down now so Phase 2 only swaps the "periodic full-frame" producer
+   for the real ring buffer.
 4. **P1.4 amiberry test config**: HDF with OS 3.2 + free P96 + stack;
    scripted boot; screenshot check via Python RFB client.
 
@@ -157,8 +176,15 @@ Exit criterion: `vncviewer amiga-host:5900` shows a live Workbench.
 
 ### Phase 2 — acceleration mapping + input (50–75h)
 
-- Dirty-region queue between card hooks and server task (the locking is the
-  hard part — design doc before code).
+- Dirty-region queue between card hooks and server process. The design is
+  now settled by the proposal's execution-model section: hooks push compact
+  op records (rect, op type, palette snapshot) into a shared ring buffer
+  with single-writer atomic discipline (interrupt-safe, **no Forbid** —
+  hooks run in the rendering task's context, sometimes at interrupt time,
+  often under layer/Intuition locks), signal the server, return in
+  microseconds. Producer never blocks: under pressure coalesce rectangles,
+  degrading to a single full-screen-dirty flag. Remaining work is the
+  concrete record format and sizes, not the architecture.
 - FillRect→RRE, screen-to-screen blit→CopyRect synthesis; other accelerated
   ops enqueue dirty rects encoded from shadow.
 - Input: PointerEvent → input.device mouse events; KeyEvent via the
@@ -184,7 +210,13 @@ real-hardware profile tuning; Docker reference image with noVNC; icons
 ### Later / companion (out of 1.0 scope)
 
 AHI audio forwarding (Phase 5, 40–60h); Electron/Tauri companion viewer
-(50–90h); MMU dirty-page tracking.
+(50–90h); MMU dirty-page tracking; game controller input (proposal §Game
+controller input — layered: host-side pad-to-keyboard mappers work today
+with zero driver work; optional GII extension in the server plus a
+lowlevel.library ReadJoyPort SetFunction shim for true axes/buttons via
+UltraVNC; companion viewer Gamepad API as the transparent path. Matters
+most in the headless container deployment, where VNC is the only input
+that exists).
 
 ## 7. Design decisions already made (from proposal — do not relitigate)
 
@@ -196,13 +228,21 @@ AHI audio forwarding (Phase 5, 40–60h); Electron/Tauri companion viewer
 - DesktopSize is mandatory; client resize requests declined.
 - Client-side cursor via Cursor pseudo-encoding (no softsprite pushing).
 - OS 3.0+, 68020+, 4MB fast min / 8MB rec.; amiberry for all emulator work.
-- Shadow FB embraced; LockBitMap handled by scoped tile-hashing, not MMU.
+- Shadow FB embraced; LockBitMap handled by scoped tile-hashing, not MMU
+  (Avnc's mandatory-MMU approach is exactly what we're avoiding).
+- Execution model: card hooks never touch the network. Hooks enqueue op
+  records into an interrupt-safe single-writer ring buffer and signal; a
+  server process spawned via CreateNewProc at driver init owns bsdsocket,
+  encoders and pacing at priority 0/−1; producer never blocks (coalesce,
+  degrading to full-screen-dirty). Server is written against the queue
+  interface as if external (standalone-daemon option preserved).
 
 ## 8. Open questions / risks (tracked, not blocking scaffold)
 
 1. Free-P96 card-init undocumented corners (Phase 1 risk) — mitigate by
    probing with p96-experiment tooling early; their plan/docs already map
-   much of the loader path.
+   much of the loader path, and the Avnc study (P1.0) may answer the rest —
+   its driver initialised against exactly this era of P96.
 2. iComp-era feature gates to enumerate during Phase 1 with both SDKs.
 3. Name: "AmiRFB" is a working title; repo is `amirfb` — fine for now.
 4. License for this repo: not yet chosen (p96-experiment uses Apache-2.0 +
