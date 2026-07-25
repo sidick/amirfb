@@ -27,6 +27,7 @@
 
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 
 #include <string.h>
 
@@ -172,31 +173,73 @@ static void on_set_pixel_format(void *ctx, const rfb_pixfmt *pf)
  * subsequent updates, so sending native bytes regardless would silently
  * corrupt the image on any such client (found live: a real TigerVNC
  * connection showed a tiled, wrong-colour mess before this path existed). */
+/* Batch several scanlines per send() rather than one syscall per row: on
+ * real/emulated bsdsocket.library, per-call overhead (locking, protocol
+ * stack traversal) dwarfs a modern host's, so a 600-row full-frame update
+ * was paying for 600 send()s where one (or a handful) would do. Sized well
+ * under the proposal's 4MB-fast-minimum floor. */
+#define AMIRFB_ROW_BATCH_BYTES 16384
+
 static void amirfb_send_shadow_rect(struct conn *c, uint16_t x, uint16_t y,
                                     uint16_t w, uint16_t h)
 {
     uint8_t hdr[RFB_RECT_HEADER_LEN];
     size_t stride = (size_t)AMIRFB_FIXED_WIDTH * AMIRFB_BYTESPERPIXEL;
     const uint8_t *src = g_framebuffer + (size_t)y * stride + (size_t)x * AMIRFB_BYTESPERPIXEL;
-    uint16_t row;
+    uint16_t row = 0;
 
     if (sock_write(c, hdr, rfb_write_rect_header(hdr, x, y, w, h, RFB_ENC_RAW)) < 0)
         return;
 
     if (rfb_pixfmt_is_r5g6b5(&c->pixfmt)) {
         size_t row_bytes = (size_t)w * AMIRFB_BYTESPERPIXEL;
-        for (row = 0; row < h; row++) {
-            if (sock_write(c, src, row_bytes) < 0)
+
+        if (row_bytes == stride) {
+            /* Rect spans the full scanline width: source rows are already
+             * contiguous in the shadow buffer -- one write for the whole
+             * rect (a full-frame baseline becomes a single send()). */
+            if (sock_write(c, src, (size_t)h * row_bytes) < 0)
                 return;
-            src += stride;
+        } else {
+            static uint8_t batch_buf[AMIRFB_ROW_BATCH_BYTES];
+            uint16_t rows_per_batch = (uint16_t)(AMIRFB_ROW_BATCH_BYTES / row_bytes);
+            if (rows_per_batch < 1)
+                rows_per_batch = 1;
+
+            while (row < h) {
+                uint16_t n = (uint16_t)(h - row);
+                uint16_t i;
+                if (n > rows_per_batch)
+                    n = rows_per_batch;
+                for (i = 0; i < n; i++)
+                    memcpy(batch_buf + (size_t)i * row_bytes,
+                           src + (size_t)i * stride, row_bytes);
+                if (sock_write(c, batch_buf, (size_t)n * row_bytes) < 0)
+                    return;
+                src += (size_t)n * stride;
+                row = (uint16_t)(row + n);
+            }
         }
     } else {
-        static uint8_t row_buf[AMIRFB_FIXED_WIDTH * 4];
-        for (row = 0; row < h; row++) {
-            rfb_pixfmt_convert_row(src, w, &c->pixfmt, row_buf);
-            if (sock_write(c, row_buf, w * rfb_pixfmt_bytespp(&c->pixfmt)) < 0)
+        static uint8_t batch_buf[AMIRFB_ROW_BATCH_BYTES];
+        size_t bytespp = rfb_pixfmt_bytespp(&c->pixfmt);
+        size_t row_bytes = (size_t)w * bytespp;
+        uint16_t rows_per_batch = (uint16_t)(AMIRFB_ROW_BATCH_BYTES / row_bytes);
+        if (rows_per_batch < 1)
+            rows_per_batch = 1;
+
+        while (row < h) {
+            uint16_t n = (uint16_t)(h - row);
+            uint16_t i;
+            if (n > rows_per_batch)
+                n = rows_per_batch;
+            for (i = 0; i < n; i++)
+                rfb_pixfmt_convert_row(src + (size_t)i * stride, w, &c->pixfmt,
+                                       batch_buf + (size_t)i * row_bytes);
+            if (sock_write(c, batch_buf, (size_t)n * row_bytes) < 0)
                 return;
-            src += stride;
+            src += (size_t)n * stride;
+            row = (uint16_t)(row + n);
         }
     }
 }
@@ -929,6 +972,13 @@ void AmirfbServerTask(void)
         int fd = accept(lfd, NULL, NULL);
         if (fd < 0)
             continue;
+        /* RFB is a stream of small, latency-sensitive messages (pointer/key
+         * events, tiny FramebufferUpdate rects) -- left at Nagle's default,
+         * our own small writes wait to coalesce while the client's delayed
+         * ACK waits on us, adding tens-to-hundreds of ms per round trip.
+         * Disabling Nagle on the accepted socket (not the listening one --
+         * TCP_NODELAY is a per-connection option) is the standard fix. */
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (char *)&one, sizeof(one));
         KPrintF((CONST_STRPTR)"amirfb: AmirfbServerTask: client connected, fd=%ld\n",
                 (LONG)fd);
         serve_connection(fd);
