@@ -351,6 +351,12 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
     bi->GraphicsControllerType = GCT_Unknown;
     bi->BitsPerCannon         = 8;
     bi->Flags                 = 0;   /* no hardware sprite/interrupt/blitter */
+    /* MoniSwitch left at 0 reads as "not set" per P96CheckBoards, and
+     * ModeNotAvailable() flags our placeholder mode unavailable (reason
+     * 0x2000, undocumented in the NDK's DI_AVAIL_* bits). Experiment:
+     * a nonzero placeholder in case an unset switch is read as
+     * "no monitor attached". See docs/p1.2-mode-registration-findings.md. */
+    bi->MoniSwitch            = 1;
     bi->SoftSpriteFlags       = RGBFF_R5G6B5;
     bi->ChipFlags             = 0;
     bi->CardFlags             = 0;
