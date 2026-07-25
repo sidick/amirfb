@@ -48,3 +48,16 @@ size_t rfb_encode_copyrect(uint8_t *out, uint16_t x, uint16_t y,
     rfb_put_u16(out + n + 2, src_y);
     return n + 4;
 }
+
+size_t rfb_encode_rre_solid(uint8_t *out, uint16_t x, uint16_t y,
+                            uint16_t w, uint16_t h, uint32_t color,
+                            const rfb_pixfmt *dst)
+{
+    size_t n = rfb_write_rect_header(out, x, y, w, h, RFB_ENC_RRE);
+
+    rfb_put_u32(out + n, 0);  /* number-of-subrectangles */
+    n += 4;
+    rfb_pixfmt_pack_pixel(color, dst, out + n);
+    n += rfb_pixfmt_bytespp(dst);
+    return n;
+}

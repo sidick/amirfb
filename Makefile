@@ -62,10 +62,11 @@ card: | $(BUILD)
 	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/rfb_pixfmt.c -o $(BUILD)/rfb_pixfmt.o
 	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/rfb_encode.c -o $(BUILD)/rfb_encode.o
 	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/rfb_session.c -o $(BUILD)/rfb_session.o
+	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/dirty_queue.c -o $(BUILD)/dirty_queue.o
 	$(M68K_CC) $(LIBLDFLAGS) -Iinclude/p96sdk -o $(BUILD)/amirfb.card \
 		$(BUILD)/libstart.o $(BUILD)/amirfb_card.o $(BUILD)/rfb_server.o \
 		$(BUILD)/rfb_pixfmt.o $(BUILD)/rfb_encode.o $(BUILD)/rfb_session.o \
-		$(BUILD)/libc_compat.o -ldebug
+		$(BUILD)/dirty_queue.o $(BUILD)/libc_compat.o -ldebug
 
 # --- Same, via the pinned Docker toolchain (no local install needed) ---
 card-docker:

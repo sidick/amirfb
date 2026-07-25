@@ -1,18 +1,16 @@
 /*
- * rfb_server.h -- Phase 1 RFB server process for amirfb.card.
+ * rfb_server.h -- RFB server process for amirfb.card.
  *
  * Spawned via CreateNewProcTagList from InitCard (docs/proposal.md
  * "Execution model": card hooks never touch the network; all
- * bsdsocket/encoding work lives in this process). Phase 1 content is
- * deliberately simple -- one client at a time, periodic full-frame Raw
- * push on request, no dirty-region queue yet -- but the process/queue
- * boundary this establishes is what Phase 2 (issue #5) plugs a real
- * producer into.
+ * bsdsocket/encoding work lives in this process).
  */
 #ifndef AMIRFB_RFB_SERVER_H
 #define AMIRFB_RFB_SERVER_H
 
 #include <exec/types.h>
+
+#include "../rfb/dirty_queue.h"
 
 /* Process entry point (CreateNewProcTagList NP_Entry). Reads the shadow
  * framebuffer base from AmirfbServerSetFramebuffer() -- classic AmigaOS
@@ -24,5 +22,12 @@ void AmirfbServerTask(void);
 
 /* Call from InitCard before CreateNewProcTagList(NP_Entry=AmirfbServerTask). */
 void AmirfbServerSetFramebuffer(UBYTE *framebuffer);
+
+/* Card render hooks (P2, issue #6) call this after performing an
+ * accelerated op via its *Default renderer, to record what changed for
+ * RFB encoding synthesis. Never blocks (dirty_queue_push() never does),
+ * safe from the rendering task's context including interrupt time --
+ * see docs/proposal.md "Execution model" and src/rfb/dirty_queue.h. */
+void AmirfbServerPushDirty(const dirty_rec *rec);
 
 #endif /* AMIRFB_RFB_SERVER_H */

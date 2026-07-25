@@ -48,6 +48,13 @@ int rfb_pixfmt_is_r5g6b5(const rfb_pixfmt *pf);
  * (true_colour == 0) are not supported and convert to 0. */
 uint32_t rfb_pixfmt_convert_pixel(uint16_t src_r5g6b5, const rfb_pixfmt *dst);
 
+/* Pack an already-converted pixel value into dst's wire bytes (bpp and
+ * endianness). o must hold rfb_pixfmt_bytespp(dst) bytes. Split out from
+ * rfb_pixfmt_convert_pixel so callers that already have a target-format
+ * value in hand (e.g. a solid fill colour for RRE) can skip the R5G6B5
+ * conversion step entirely. */
+void rfb_pixfmt_pack_pixel(uint32_t v, const rfb_pixfmt *dst, uint8_t *o);
+
 /* Convert npixels of native big-endian R5G6B5 source (2 bytes/pixel) into
  * dst's wire format. out must hold npixels * rfb_pixfmt_bytespp(dst)
  * bytes. Safe to call with dst == a native R5G6B5 format too (though

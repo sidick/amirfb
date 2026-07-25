@@ -37,6 +37,7 @@
 #include "../rfb/rfb_pixfmt.h"
 #include "../rfb/rfb_encode.h"
 #include "../rfb/rfb_session.h"
+#include "../rfb/dirty_queue.h"
 
 extern struct ExecBase *SysBase;
 /* DOSBase: declared extern by <proto/dos.h> itself, opened once in
@@ -75,9 +76,39 @@ void AmirfbServerSetFramebuffer(UBYTE *framebuffer)
     g_framebuffer = framebuffer;
 }
 
+/* ---- dirty-region queue integration (P2, issue #6, completing #5) -------
+ *
+ * One global queue: this driver serves one client at a time (issue
+ * scoped separately), so there's exactly one "what changed since the
+ * last successful drain" state to track, not one per connection.
+ *
+ * Signal protocol: the server task allocates one Exec signal bit at
+ * startup and remembers its own Task pointer; AmirfbServerPushDirty()
+ * (called from card render hooks, a different task's context, possibly
+ * at interrupt time) does the push then Signal()s that bit. The
+ * connection loop waits on this bit combined with the client socket's
+ * readiness via WaitSelect() (the standard bsdsocket idiom for mixing
+ * socket I/O with arbitrary Exec signals in one blocking wait -- confirmed
+ * against real NDK headers, not assumed), so it reacts promptly to new
+ * dirty data without polling and without abandoning blocking-style I/O
+ * for the normal client-request path. */
+static dirty_queue g_dirty_queue;
+static struct Task *g_server_task;
+static LONG g_dirty_signal_num = -1;   /* AllocSignal() result; -1 = none allocated */
+
+void AmirfbServerPushDirty(const dirty_rec *rec)
+{
+    dirty_queue_push(&g_dirty_queue, rec);
+    if (g_server_task && g_dirty_signal_num >= 0)
+        Signal(g_server_task, 1UL << g_dirty_signal_num);
+}
+
 struct conn {
     int fd;
     rfb_pixfmt pixfmt;   /* client's negotiated format, via on_set_pixel_format */
+    int pending_request;      /* an unanswered FramebufferUpdateRequest exists */
+    int pending_incremental;  /* ...and it was incremental (defer if nothing dirty) */
+    int first_update_pending; /* next answer must be a full baseline frame */
 };
 
 static int sock_write(void *ctx, const uint8_t *buf, size_t len)
@@ -99,53 +130,153 @@ static void on_set_pixel_format(void *ctx, const rfb_pixfmt *pf)
     c->pixfmt = *pf;
 }
 
-/* Phase 1 has exactly one mode and the arena has no row padding (stride
- * == width * bytespp exactly), so the whole framebuffer is one
- * contiguous blob. When the client's negotiated format is wire-identical
- * to our native R5G6B5 (the common case if it just accepts ServerInit's
- * declared format), that blob can go straight to the socket with zero
- * conversion -- no need to route through rfb_encode_raw()'s per-row loop
- * or a staging buffer at all.
+/* Raw-encode (converting per the client's negotiated pixfmt if needed) an
+ * arbitrary sub-rectangle of the shadow framebuffer -- one row at a time
+ * via a small static staging buffer, not a whole-frame buffer, which at
+ * worst case (32bpp) would be 800*600*4 = 1.92MB, eating most of the
+ * proposal's stated 4MB-fast-minimum floor for nothing. Shared by the
+ * full-frame baseline and by DIRTY_OP_GENERIC/PALETTE records, which have
+ * no synthesis available and must be re-encoded from the shadow.
  *
- * Real clients commonly negotiate their own preferred format instead
- * (e.g. TigerVNC defaults to 32bpp RGB888) -- RFC 6143 makes SetPixelFormat
- * client-authoritative for all subsequent updates, so sending native bytes
- * regardless would silently corrupt the image on any such client (found
- * live: a real TigerVNC connection showed a tiled, wrong-colour mess before
- * this path existed). For that case, convert one row at a time into a
- * small static staging buffer -- not a whole-frame buffer, which at worst
- * case (32bpp) would be 800*600*4 = 1.92MB, eating most of the proposal's
- * stated 4MB-fast-minimum floor for nothing. */
+ * Real clients commonly negotiate their own preferred format instead of
+ * accepting ServerInit's declared one (e.g. TigerVNC defaults to 32bpp
+ * RGB888) -- RFC 6143 makes SetPixelFormat client-authoritative for all
+ * subsequent updates, so sending native bytes regardless would silently
+ * corrupt the image on any such client (found live: a real TigerVNC
+ * connection showed a tiled, wrong-colour mess before this path existed). */
+static void amirfb_send_shadow_rect(struct conn *c, uint16_t x, uint16_t y,
+                                    uint16_t w, uint16_t h)
+{
+    uint8_t hdr[RFB_RECT_HEADER_LEN];
+    size_t stride = (size_t)AMIRFB_FIXED_WIDTH * AMIRFB_BYTESPERPIXEL;
+    const uint8_t *src = g_framebuffer + (size_t)y * stride + (size_t)x * AMIRFB_BYTESPERPIXEL;
+    uint16_t row;
+
+    if (sock_write(c, hdr, rfb_write_rect_header(hdr, x, y, w, h, RFB_ENC_RAW)) < 0)
+        return;
+
+    if (rfb_pixfmt_is_r5g6b5(&c->pixfmt)) {
+        size_t row_bytes = (size_t)w * AMIRFB_BYTESPERPIXEL;
+        for (row = 0; row < h; row++) {
+            if (sock_write(c, src, row_bytes) < 0)
+                return;
+            src += stride;
+        }
+    } else {
+        static uint8_t row_buf[AMIRFB_FIXED_WIDTH * 4];
+        for (row = 0; row < h; row++) {
+            rfb_pixfmt_convert_row(src, w, &c->pixfmt, row_buf);
+            if (sock_write(c, row_buf, w * rfb_pixfmt_bytespp(&c->pixfmt)) < 0)
+                return;
+            src += stride;
+        }
+    }
+}
+
+static void amirfb_send_full_frame(struct conn *c)
+{
+    uint8_t hdr[4];
+    sock_write(c, hdr, rfb_write_update_header(hdr, 1));
+    amirfb_send_shadow_rect(c, 0, 0, AMIRFB_FIXED_WIDTH, AMIRFB_FIXED_HEIGHT);
+}
+
+/* Encode one drained dirty_rec as its own rectangle within an
+ * already-started FramebufferUpdate message (the caller already sent the
+ * header/nrects). FillRect/CopyRect synthesise directly from the op
+ * record -- no pixel data read at all; anything else re-encodes from the
+ * shadow buffer for just that rect. */
+static void amirfb_send_dirty_rec(struct conn *c, const dirty_rec *r)
+{
+    switch (r->op) {
+    case DIRTY_OP_FILLRECT: {
+        /* header + num-subrects(4) + up to 4 bytes/pixel. */
+        uint8_t buf[RFB_RECT_HEADER_LEN + 4 + 4];
+        uint32_t color = rfb_pixfmt_convert_pixel((uint16_t)r->color, &c->pixfmt);
+        size_t n = rfb_encode_rre_solid(buf, r->x, r->y, r->w, r->h, color, &c->pixfmt);
+        sock_write(c, buf, n);
+        break;
+    }
+    case DIRTY_OP_COPYRECT: {
+        uint8_t buf[RFB_RECT_HEADER_LEN + 4];
+        size_t n = rfb_encode_copyrect(buf, r->x, r->y, r->w, r->h, r->src_x, r->src_y);
+        sock_write(c, buf, n);
+        break;
+    }
+    case DIRTY_OP_GENERIC:
+    case DIRTY_OP_PALETTE:
+    default:
+        amirfb_send_shadow_rect(c, r->x, r->y, r->w, r->h);
+        break;
+    }
+}
+
+/* Drains the dirty queue (or takes the full-screen-dirty flag) and sends
+ * whatever's pending as one FramebufferUpdate message, if there's an
+ * unanswered request to satisfy. Called after every wake-up in
+ * serve_connection's loop -- both client-request-driven (bytes arrived)
+ * and dirty-signal-driven (a card hook pushed something) -- so it's a
+ * cheap no-op check the rest of the time.
+ *
+ * Deliberately ignores the client-specified sub-rect in
+ * FramebufferUpdateRequest (x/y/w/h) for now: always answers with
+ * everything currently dirty, or the whole screen. Honouring a partial
+ * request is a possible future refinement, not required for correctness
+ * (a client asking for less than the whole screen still gets a valid,
+ * if slightly wasteful, superset). */
+static void amirfb_try_send_update(struct conn *c)
+{
+    dirty_rec recs[DIRTY_QUEUE_CAPACITY];
+    size_t n;
+    int full;
+
+    if (!c->pending_request)
+        return;
+
+    if (c->first_update_pending) {
+        /* New connection: no prior frame to diff against, regardless of
+         * what the dirty queue (shared across connections) thinks. */
+        amirfb_send_full_frame(c);
+        c->first_update_pending = 0;
+        c->pending_request = 0;
+        return;
+    }
+
+    full = dirty_queue_take_full_screen(&g_dirty_queue);
+    n = full ? 0 : dirty_queue_pop(&g_dirty_queue, recs, DIRTY_QUEUE_CAPACITY);
+
+    if (!full && n == 0) {
+        if (!c->pending_incremental) {
+            /* Client wants a fresh frame right now regardless of dirty
+             * state (RFC 6143: non-incremental means "send everything"). */
+            amirfb_send_full_frame(c);
+            c->pending_request = 0;
+        }
+        /* incremental + nothing dirty: leave the request pending and wait
+         * for the next wake-up (client bytes or a dirty signal) rather
+         * than answer with an empty/wasted update. */
+        return;
+    }
+
+    if (full) {
+        amirfb_send_full_frame(c);
+    } else {
+        uint8_t hdr[4];
+        size_t i;
+        if (sock_write(c, hdr, rfb_write_update_header(hdr, (uint16_t)n)) == 0)
+            for (i = 0; i < n; i++)
+                amirfb_send_dirty_rec(c, &recs[i]);
+    }
+    c->pending_request = 0;
+}
+
 static void on_update_request(void *ctx, int incremental, uint16_t x,
                               uint16_t y, uint16_t w, uint16_t h)
 {
     struct conn *c = ctx;
-    uint8_t hdr[4 + RFB_RECT_HEADER_LEN];
-    size_t n;
+    (void)x; (void)y; (void)w; (void)h;
 
-    (void)incremental; (void)x; (void)y; (void)w; (void)h;
-
-    n  = rfb_write_update_header(hdr, 1);
-    n += rfb_write_rect_header(hdr + n, 0, 0, AMIRFB_FIXED_WIDTH,
-                               AMIRFB_FIXED_HEIGHT, RFB_ENC_RAW);
-    if (sock_write(c, hdr, n) < 0)
-        return;
-
-    if (rfb_pixfmt_is_r5g6b5(&c->pixfmt)) {
-        sock_write(c, g_framebuffer, AMIRFB_FRAMEBUFFER_SIZE);
-    } else {
-        static uint8_t row_buf[AMIRFB_FIXED_WIDTH * 4];
-        size_t row;
-        size_t stride = (size_t)AMIRFB_FIXED_WIDTH * AMIRFB_BYTESPERPIXEL;
-
-        for (row = 0; row < AMIRFB_FIXED_HEIGHT; row++) {
-            rfb_pixfmt_convert_row(g_framebuffer + row * stride,
-                                  AMIRFB_FIXED_WIDTH, &c->pixfmt, row_buf);
-            if (sock_write(c, row_buf,
-                          AMIRFB_FIXED_WIDTH * rfb_pixfmt_bytespp(&c->pixfmt)) < 0)
-                return;
-        }
-    }
+    c->pending_request     = 1;
+    c->pending_incremental = incremental;
 }
 
 /* ---- input.device: pointer injection (P2, issue #7) ---------------------
@@ -622,6 +753,9 @@ static void serve_connection(int fd)
     g_current_qualifier_mask = 0;
 
     c.fd = fd;
+    c.pending_request     = 0;
+    c.pending_incremental = 0;
+    c.first_update_pending = 1;
     rfb_pixfmt_r5g6b5(&c.pixfmt);
     if (rfb_session_start(&sess, &cfg, &ops, &c) < 0) {
         KPrintF((CONST_STRPTR)"amirfb: serve_connection: rfb_session_start failed, fd=%ld\n",
@@ -629,9 +763,46 @@ static void serve_connection(int fd)
         return;
     }
 
-    while ((n = recv(fd, (char *)buf, sizeof(buf), 0)) > 0)
-        if (rfb_session_input(&sess, buf, (size_t)n) < 0)
+    /* Fresh connection: discard any dirty state accumulated before this
+     * client connected (or left over from a previous one, since the
+     * queue is global) -- first_update_pending forces a full baseline
+     * frame regardless of what's drained here. */
+    {
+        dirty_rec discard[DIRTY_QUEUE_CAPACITY];
+        dirty_queue_take_full_screen(&g_dirty_queue);
+        while (dirty_queue_pop(&g_dirty_queue, discard, DIRTY_QUEUE_CAPACITY) > 0)
+            ;
+    }
+
+    for (;;) {
+        fd_set readfds;
+        ULONG sigmask = g_dirty_signal_num >= 0 ? (1UL << g_dirty_signal_num) : 0;
+        LONG nready;
+
+        FD_ZERO(&readfds);
+        FD_SET(fd, &readfds);
+
+        /* Blocks (timeout=NULL) until either the socket has data or our
+         * dirty signal fires -- the standard bsdsocket idiom for mixing
+         * socket I/O with arbitrary Exec signals in one wait, so we react
+         * to accelerated-op updates promptly without polling. */
+        nready = WaitSelect(fd + 1, &readfds, NULL, NULL, NULL, &sigmask);
+        if (nready < 0)
             break;
+
+        if (FD_ISSET(fd, &readfds)) {
+            n = recv(fd, (char *)buf, sizeof(buf), 0);
+            if (n <= 0)
+                break;
+            if (rfb_session_input(&sess, buf, (size_t)n) < 0)
+                break;
+        }
+
+        /* Checked on every wake-up regardless of which event fired: a
+         * client request and new dirty data can each make the other
+         * newly answerable. */
+        amirfb_try_send_update(&c);
+    }
 }
 
 void AmirfbServerTask(void)
@@ -640,6 +811,14 @@ void AmirfbServerTask(void)
     int tries;
     int one = 1;
     struct sockaddr_in addr;
+
+    dirty_queue_init(&g_dirty_queue, AMIRFB_FIXED_WIDTH, AMIRFB_FIXED_HEIGHT);
+    g_server_task = FindTask(NULL);
+    g_dirty_signal_num = AllocSignal(-1);
+    if (g_dirty_signal_num < 0)
+        KPrintF((CONST_STRPTR)"amirfb: AmirfbServerTask: AllocSignal failed -- "
+                "dirty updates only get noticed when the client's own next "
+                "request happens to arrive, not promptly\n");
 
     for (tries = 0; tries < AMIRFB_BSDSOCKET_RETRIES && !SocketBase; tries++) {
         SocketBase = OpenLibrary((STRPTR)"bsdsocket.library", 4);

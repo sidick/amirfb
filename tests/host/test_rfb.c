@@ -150,6 +150,40 @@ static void test_copyrect_and_update_header(void)
     CHECK(rfb_get_u16(out + 12) == 5 && rfb_get_u16(out + 14) == 6);
 }
 
+static void test_rre_solid_encode(void)
+{
+    rfb_pixfmt a8r8g8b8, little16;
+    uint8_t out[RFB_RECT_HEADER_LEN + 4 + 4];
+    size_t n;
+
+    /* Native 16bpp target: colour is already a packed R5G6B5 value,
+     * written big-endian, 2 bytes/pixel. */
+    {
+        rfb_pixfmt native;
+        rfb_pixfmt_r5g6b5(&native);
+        n = rfb_encode_rre_solid(out, 10, 20, 30, 40, 0xF800, &native);
+        CHECK(n == RFB_RECT_HEADER_LEN + 4 + 2);
+        CHECK(rfb_get_u16(out + 0) == 10 && rfb_get_u16(out + 4) == 30); /* x, w */
+        CHECK((int32_t)rfb_get_u32(out + 8) == RFB_ENC_RRE);
+        CHECK(rfb_get_u32(out + RFB_RECT_HEADER_LEN) == 0); /* num-subrects */
+        CHECK(rfb_get_u16(out + RFB_RECT_HEADER_LEN + 4) == 0xF800);
+    }
+
+    /* 32bpp big-endian target. */
+    rfb_pixfmt_a8r8g8b8(&a8r8g8b8);
+    n = rfb_encode_rre_solid(out, 0, 0, 5, 5, 0x00FF0000u, &a8r8g8b8);
+    CHECK(n == RFB_RECT_HEADER_LEN + 4 + 4);
+    CHECK(rfb_get_u32(out + RFB_RECT_HEADER_LEN) == 0);
+    CHECK(rfb_get_u32(out + RFB_RECT_HEADER_LEN + 4) == 0x00FF0000u);
+
+    /* Little-endian 16bpp target: byte order should reverse. */
+    rfb_pixfmt_r5g6b5(&little16);
+    little16.big_endian = 0;
+    n = rfb_encode_rre_solid(out, 0, 0, 1, 1, 0x1234, &little16);
+    CHECK(n == RFB_RECT_HEADER_LEN + 4 + 2);
+    CHECK(out[RFB_RECT_HEADER_LEN + 4] == 0x34 && out[RFB_RECT_HEADER_LEN + 5] == 0x12);
+}
+
 int main(void)
 {
     test_wire_helpers();
@@ -158,6 +192,7 @@ int main(void)
     test_server_init();
     test_raw_encode();
     test_copyrect_and_update_header();
+    test_rre_solid_encode();
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

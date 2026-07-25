@@ -80,6 +80,8 @@
 #include <dos/dostags.h>
 #include <clib/debug_protos.h>
 
+#include <string.h>
+
 #include <boardinfo.h>
 
 #include "amirfb_card.h"
@@ -475,6 +477,171 @@ static APTR AmirfbAllocCardMemAbs(struct BoardInfo *bi __asm("a0"),
     return NULL;
 }
 
+/* ---- accelerated-op dirty tracking (P2, issue #6) -------------------------
+ *
+ * FillRect/BlitRect still perform the actual operation via their *Default
+ * CPU renderer -- we have no real acceleration hardware, so "synthesis"
+ * here means recording enough about the op for the RFB server to encode
+ * it directly (RRE for a solid fill, CopyRect for a same-surface blit)
+ * without ever reading pixels back out of the shadow buffer, per
+ * docs/proposal.md ("several RFB encodings can be synthesised directly
+ * from P96 operations without ever reading the framebuffer").
+ *
+ * Only pushes a dirty record when the op's RenderInfo->Memory is our one
+ * visible framebuffer (bi->MemoryBase) -- Phase 1/2's single-screen
+ * assumption. An op against some other (off-screen) bitmap on our board
+ * still gets drawn correctly via *Default, just isn't reported as a
+ * screen change: the safe direction to be wrong in is silently missing
+ * an update to a buffer nobody's looking at, not corrupting the RFB
+ * stream with content from it. */
+static void AmirfbFillRect(struct BoardInfo *bi __asm("a0"),
+                          struct RenderInfo *ri __asm("a1"),
+                          WORD x __asm("d0"), WORD y __asm("d1"),
+                          WORD w __asm("d2"), WORD h __asm("d3"),
+                          ULONG color __asm("d4"), UBYTE mask __asm("d5"),
+                          RGBFTYPE format __asm("d7"))
+{
+    bi->FillRectDefault(bi, ri, x, y, w, h, color, mask, format);
+
+    if (ri->Memory == (APTR)bi->MemoryBase) {
+        dirty_rec rec;
+        memset(&rec, 0, sizeof(rec));
+        rec.op    = DIRTY_OP_FILLRECT;
+        rec.x     = (uint16_t)x;
+        rec.y     = (uint16_t)y;
+        rec.w     = (uint16_t)w;
+        rec.h     = (uint16_t)h;
+        rec.color = (uint32_t)color;
+        AmirfbServerPushDirty(&rec);
+    }
+}
+
+/* Register args per boardinfo.h and confirmed against ~/src/p96-experiment's
+ * own reference driver docs (d0,d1=srcx,srcy; d2,d3=dstx,dsty; d4,d5=w,h;
+ * d6=mask) -- BlitRect operates on a single RenderInfo (source and dest
+ * within the same surface), exactly RFB CopyRect's own "copy from
+ * elsewhere in the same framebuffer" shape. */
+static void AmirfbBlitRect(struct BoardInfo *bi __asm("a0"),
+                          struct RenderInfo *ri __asm("a1"),
+                          WORD srcx __asm("d0"), WORD srcy __asm("d1"),
+                          WORD dstx __asm("d2"), WORD dsty __asm("d3"),
+                          WORD w __asm("d4"), WORD h __asm("d5"),
+                          UBYTE mask __asm("d6"), RGBFTYPE format __asm("d7"))
+{
+    bi->BlitRectDefault(bi, ri, srcx, srcy, dstx, dsty, w, h, mask, format);
+
+    if (ri->Memory == (APTR)bi->MemoryBase) {
+        dirty_rec rec;
+        memset(&rec, 0, sizeof(rec));
+        rec.op    = DIRTY_OP_COPYRECT;
+        rec.x     = (uint16_t)dstx;
+        rec.y     = (uint16_t)dsty;
+        rec.w     = (uint16_t)w;
+        rec.h     = (uint16_t)h;
+        rec.src_x = (uint16_t)srcx;
+        rec.src_y = (uint16_t)srcy;
+        AmirfbServerPushDirty(&rec);
+    }
+}
+
+/* Shared by the render vectors below that have no compact synthesis
+ * target (InvertRect/BlitTemplate/BlitPattern carry an exact rect but no
+ * single colour/source to encode from; DrawLine doesn't even carry a
+ * rect, see AmirfbDrawLine) -- pushes a plain DIRTY_OP_GENERIC record, so
+ * the RFB server knows to re-encode that area from the shadow buffer
+ * rather than leaving it stale. Clamps to the visible screen: unlike
+ * FillRect/BlitRect (whose coordinates come straight from P96 core,
+ * already clipped to the bitmap), DrawLine's bounding box here is our
+ * own approximation and could stray outside it. */
+static void amirfb_push_generic_dirty(struct BoardInfo *bi, struct RenderInfo *ri,
+                                      WORD x, WORD y, WORD w, WORD h)
+{
+    dirty_rec rec;
+
+    if (ri->Memory != (APTR)bi->MemoryBase)
+        return;
+
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (w <= 0 || h <= 0 || x >= AMIRFB_FIXED_WIDTH || y >= AMIRFB_FIXED_HEIGHT)
+        return;
+    if (x + w > AMIRFB_FIXED_WIDTH)  w = AMIRFB_FIXED_WIDTH - x;
+    if (y + h > AMIRFB_FIXED_HEIGHT) h = AMIRFB_FIXED_HEIGHT - y;
+
+    memset(&rec, 0, sizeof(rec));
+    rec.op = DIRTY_OP_GENERIC;
+    rec.x = (uint16_t)x;
+    rec.y = (uint16_t)y;
+    rec.w = (uint16_t)w;
+    rec.h = (uint16_t)h;
+    AmirfbServerPushDirty(&rec);
+}
+
+/* Used for the icon-selection highlight (proven live in issue #7's
+ * pointer-injection test: clicking an icon inverts it) among other
+ * things -- without this hook, that kind of change would go completely
+ * unreported to the dirty queue and never reach a connected client. */
+static void AmirfbInvertRect(struct BoardInfo *bi __asm("a0"),
+                            struct RenderInfo *ri __asm("a1"),
+                            WORD x __asm("d0"), WORD y __asm("d1"),
+                            WORD w __asm("d2"), WORD h __asm("d3"),
+                            UBYTE mask __asm("d4"), RGBFTYPE format __asm("d7"))
+{
+    bi->InvertRectDefault(bi, ri, x, y, w, h, mask, format);
+    amirfb_push_generic_dirty(bi, ri, x, y, w, h);
+}
+
+/* Font/text glyph rendering goes through this -- easily the single most
+ * common render op in normal Workbench/window use after FillRect, so
+ * leaving it unhooked would make most on-screen text invisible over RFB
+ * under the new dirty-queue-driven model. */
+static void AmirfbBlitTemplate(struct BoardInfo *bi __asm("a0"),
+                              struct RenderInfo *ri __asm("a1"),
+                              struct Template *tmpl __asm("a2"),
+                              WORD x __asm("d0"), WORD y __asm("d1"),
+                              WORD w __asm("d2"), WORD h __asm("d3"),
+                              UBYTE mask __asm("d4"), RGBFTYPE format __asm("d7"))
+{
+    bi->BlitTemplateDefault(bi, ri, tmpl, x, y, w, h, mask, format);
+    amirfb_push_generic_dirty(bi, ri, x, y, w, h);
+}
+
+static void AmirfbBlitPattern(struct BoardInfo *bi __asm("a0"),
+                             struct RenderInfo *ri __asm("a1"),
+                             struct Pattern *pat __asm("a2"),
+                             WORD x __asm("d0"), WORD y __asm("d1"),
+                             WORD w __asm("d2"), WORD h __asm("d3"),
+                             UBYTE mask __asm("d4"), RGBFTYPE format __asm("d7"))
+{
+    bi->BlitPatternDefault(bi, ri, pat, x, y, w, h, mask, format);
+    amirfb_push_generic_dirty(bi, ri, x, y, w, h);
+}
+
+/* struct Line (boardinfo.h) is Bresenham-parameterised (start point +
+ * pixel count + per-step deltas/error terms), not simple endpoints, so
+ * there's no exact rect to read off it directly. Rather than replicate
+ * the stepping algorithm just to compute a dirty bound, use a
+ * deliberately generous square of side 2*Length+1 centred on the start
+ * point: always a safe superset (the actual line can move at most
+ * Length pixels from its start along either axis, by definition), just
+ * not a tight one. DrawLine is relatively infrequent in normal GUI use
+ * (window borders, drag outlines) compared to FillRect/BlitTemplate, so
+ * the extra re-encoded area this costs is a reasonable trade against the
+ * risk of a subtle bug in a hand-rolled Bresenham bound. */
+static void AmirfbDrawLine(struct BoardInfo *bi __asm("a0"),
+                          struct RenderInfo *ri __asm("a1"),
+                          struct Line *line __asm("a2"),
+                          UBYTE mask __asm("d0"), RGBFTYPE format __asm("d7"))
+{
+    WORD span;
+
+    bi->DrawLineDefault(bi, ri, line, mask, format);
+
+    span = (WORD)line->Length;
+    amirfb_push_generic_dirty(bi, ri, (WORD)(line->X - span), (WORD)(line->Y - span),
+                              (WORD)(2 * span + 1), (WORD)(2 * span + 1));
+}
+
 /* ---- InitCard ------------------------------------------------------------
  * a1 = ToolTypes: a NULL-terminated STRPTR array (icon do_ToolTypes format;
  * confirmed against PiccoloSD64.card.asm's DACHACK scan loop). Phase 1
@@ -560,11 +727,22 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
     bi->ReInitMemory               = AmirfbReInitMemory;
     bi->AllocCardMemAbs            = AmirfbAllocCardMemAbs;
 
-    /* Deliberately untouched: every render vector (FillRect, BlitRect,
-     * BlitTemplate, DrawLine, ...) stays pointed at the core's *Default
-     * CPU renderer, installed before InitCard ran. Phase 2 overrides only
-     * FillRect (-> RRE) and same-format BlitRect (-> CopyRect); see
-     * issue #6. */
+    bi->FillRect                   = AmirfbFillRect;
+    bi->BlitRect                   = AmirfbBlitRect;
+    bi->InvertRect                 = AmirfbInvertRect;
+    bi->BlitTemplate               = AmirfbBlitTemplate;
+    bi->BlitPattern                = AmirfbBlitPattern;
+    bi->DrawLine                   = AmirfbDrawLine;
+
+    /* Deliberately untouched: BlitRectNoMaskComplete (cross-surface blit --
+     * less common in practice than same-surface BlitRect/BlitTemplate, and
+     * a source outside our one visible framebuffer can't become a CopyRect
+     * anyway), and the Planar/WriteYUVRect vectors (irrelevant to our
+     * chunky-truecolor-only board, which never advertises RGBFB_NONE).
+     * Direct CPU writes under LockBitMap are a different, harder problem
+     * entirely -- proposal's own "one genuinely hard problem" section --
+     * solved by tile-hashing (Phase 3), not by hooking more render
+     * vectors by hand. */
 
     /* Without this, the board initialises but advertises no usable mode
      * (ModeList/p96AllocModeListTags show nothing) -- see the

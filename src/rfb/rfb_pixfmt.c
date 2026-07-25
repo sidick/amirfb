@@ -103,6 +103,26 @@ uint32_t rfb_pixfmt_convert_pixel(uint16_t src_r5g6b5, const rfb_pixfmt *dst)
     return (r << dst->red_shift) | (g << dst->green_shift) | (b << dst->blue_shift);
 }
 
+void rfb_pixfmt_pack_pixel(uint32_t v, const rfb_pixfmt *dst, uint8_t *o)
+{
+    switch (rfb_pixfmt_bytespp(dst)) {
+    case 1:
+        o[0] = (uint8_t)v;
+        break;
+    case 2:
+        if (dst->big_endian) rfb_put_u16(o, (uint16_t)v);
+        else { o[0] = (uint8_t)v; o[1] = (uint8_t)(v >> 8); }
+        break;
+    default: /* 4 */
+        if (dst->big_endian) rfb_put_u32(o, v);
+        else {
+            o[0] = (uint8_t)v;       o[1] = (uint8_t)(v >> 8);
+            o[2] = (uint8_t)(v >> 16); o[3] = (uint8_t)(v >> 24);
+        }
+        break;
+    }
+}
+
 void rfb_pixfmt_convert_row(const uint8_t *src, size_t npixels,
                             const rfb_pixfmt *dst, uint8_t *out)
 {
@@ -112,24 +132,7 @@ void rfb_pixfmt_convert_row(const uint8_t *src, size_t npixels,
     for (i = 0; i < npixels; i++) {
         uint16_t s = rfb_get_u16(src + i * 2);
         uint32_t v = rfb_pixfmt_convert_pixel(s, dst);
-        uint8_t *o = out + i * bpp;
-
-        switch (bpp) {
-        case 1:
-            o[0] = (uint8_t)v;
-            break;
-        case 2:
-            if (dst->big_endian) rfb_put_u16(o, (uint16_t)v);
-            else { o[0] = (uint8_t)v; o[1] = (uint8_t)(v >> 8); }
-            break;
-        default: /* 4 */
-            if (dst->big_endian) rfb_put_u32(o, v);
-            else {
-                o[0] = (uint8_t)v;       o[1] = (uint8_t)(v >> 8);
-                o[2] = (uint8_t)(v >> 16); o[3] = (uint8_t)(v >> 24);
-            }
-            break;
-        }
+        rfb_pixfmt_pack_pixel(v, dst, out + i * bpp);
     }
 }
 
