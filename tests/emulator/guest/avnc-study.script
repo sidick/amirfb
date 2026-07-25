@@ -1,0 +1,4 @@
+; Full Avnc study cycle: stage files, load the P96fb16 board, launch Avnc.
+Execute Source:tests/emulator/guest/avnc-setup.script
+SYS:Storage/Monitors/P96fb16
+Execute Source:tests/emulator/guest/avnc-run.script

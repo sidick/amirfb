@@ -1,0 +1,7 @@
+; amirfb guest startup hook -- executed from S:User-Startup when the repo
+; is mounted as Source: (see install-hook.script). Keep boot-safe: nothing
+; here may block or fail the boot.
+If EXISTS Source:build/amirfb.card
+  Copy >NIL: Source:build/amirfb.card LIBS:Picasso96/amirfb.card
+  Echo "amirfb: installed fresh amirfb.card from Source:build"
+EndIf

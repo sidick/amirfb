@@ -1,0 +1,12 @@
+; One-time: add the amirfb guest hook to S:User-Startup.
+; Run in the guest with:  Execute Source:tests/emulator/guest/install-hook.script
+Search >NIL: S:User-Startup "amirfb guest hook" QUIET
+If WARN
+  Echo >>S:User-Startup "; amirfb guest hook"
+  Echo >>S:User-Startup "If EXISTS Source:tests/emulator/guest/startup.script"
+  Echo >>S:User-Startup "  Execute Source:tests/emulator/guest/startup.script"
+  Echo >>S:User-Startup "EndIf"
+  Echo "amirfb: hook added to S:User-Startup"
+Else
+  Echo "amirfb: hook already present"
+EndIf

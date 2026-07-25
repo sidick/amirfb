@@ -1,0 +1,12 @@
+; Avnc study round 3. Order matters: everything before Avnc, because
+; Avnc's console window steals shell focus once it opens.
+; All output host-readable in Source:build/out/.
+Execute Source:tests/emulator/guest/avnc-setup.script
+SYS:Storage/Monitors/P96fb16
+Source:build/p96examples/P96CheckBoards >Source:build/out/checkboards.txt
+Run >Source:build/out/openscreen.txt Source:build/p96examples/OpenScreen Width=640 Height=480 Depth=16
+; give OpenScreen a moment, then record the process table for the host
+Wait 2
+Status >Source:build/out/status.txt FULL
+Execute Source:tests/emulator/guest/avnc-run.script
+Echo "study3 staged; Avnc last."

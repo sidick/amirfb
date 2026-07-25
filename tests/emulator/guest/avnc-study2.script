@@ -1,0 +1,10 @@
+; Avnc study round 2: verify the board exists before serving it, open a
+; screen on it, then Avnc. Output lands in Source:build/out for host-side
+; reading. Run AFTER a clean boot.
+Execute Source:tests/emulator/guest/avnc-setup.script
+SYS:Storage/Monitors/P96fb16
+Source:build/p96examples/P96CheckBoards >Source:build/out/checkboards.txt
+Source:build/p96examples/ModeList >Source:build/out/modelist.txt
+Execute Source:tests/emulator/guest/avnc-run.script
+Run >NIL: Source:build/p96examples/OpenScreen Width=640 Height=480 Depth=16
+Echo "study2 done: board probed, screen opening, Avnc up"

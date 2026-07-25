@@ -1,0 +1,9 @@
+; Launch Avnc (issue #25 study) as a Workbench-style process so the icon
+; tooltypes apply (PORT=5904, PASSWORD=333). Uses WBRun V6 from the ParM
+; package (needs parm.library), staged at Source:build/parm.
+If NOT EXISTS LIBS:parm.library
+  Copy >NIL: Source:build/parm/ParM_V6.02/Lib/parm.library LIBS:
+EndIf
+Copy >NIL: Source:build/parm/ParM_V6.02/WBRun C:
+C:WBRun RAM:Avnc
+Echo "Avnc launched via WBRun. Expect listener on 5904, password 333."

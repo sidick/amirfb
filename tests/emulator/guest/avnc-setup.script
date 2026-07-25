@@ -1,0 +1,10 @@
+; Avnc beta6b study setup (issue #25). Idempotent.
+; Expects the archive extracted at Source:build/avnc/Avnc-beta6b
+; (host: make sure build/avnc is extracted; see docs/avnc/README.md).
+Copy >NIL: Source:build/avnc/Avnc-beta6b/Libs/p96fb.card LIBS:Picasso96/
+Copy >NIL: Source:build/avnc/Avnc-beta6b/Monitors/P96fb16 SYS:Storage/Monitors/
+Copy >NIL: Source:build/avnc/Avnc-beta6b/Monitors/P96fb16.info SYS:Storage/Monitors/
+Copy >NIL: Source:build/avnc/Avnc-beta6b/Avnc RAM:
+Copy >NIL: Source:build/avnc/Avnc-beta6b/Avnc.info RAM:
+Echo "Avnc staged: p96fb.card in LIBS:Picasso96, P96fb16 monitor in"
+Echo "SYS:Storage/Monitors, Avnc in RAM:. Launch the monitor, then Avnc."
