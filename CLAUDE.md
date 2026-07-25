@@ -76,10 +76,12 @@ don't relitigate) and `docs/implementation-plan.md` (phases, reused assets).
   empty host/port just defaults to `0.0.0.0:1234`). Listens on
   **`[::1]:1234` (IPv6 loopback only** — `127.0.0.1` gets
   connection-refused) despite the `0.0.0.0` in the config string.
-  Verified live end-to-end with `tools/probe/serialtest.c`. Do not add
-  the `/wait` suffix (the GUI's "wait for connection" option, producing
-  `TCP://0.0.0.0:1234/wait`) — it SIGABRTs amiberry itself, a host-side
-  amiberry bug.
+  Verified live end-to-end with `tools/probe/serialtest.c`. The `/wait`
+  suffix (the GUI's "wait for connection" option, producing
+  `TCP://0.0.0.0:1234/wait`) has worked for Simon before and is fine to
+  use — the SIGABRT seen once was from switching to it on an already-
+  running instance, not from `/wait` itself (see the quit/relaunch
+  caveat below).
 - **If amiberry hangs on launch after a prior crash/kill**, it's likely
   stuck in macOS's own "app quit unexpectedly, reopen windows?" modal
   (invisible in the log — `sample <pid>` shows
