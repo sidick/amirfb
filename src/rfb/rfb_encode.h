@@ -47,4 +47,24 @@ size_t rfb_encode_rre_solid(uint8_t *out, uint16_t x, uint16_t y,
                             uint16_t w, uint16_t h, uint32_t color,
                             const rfb_pixfmt *dst);
 
+/* Cursor pseudo-encoding (RFC 6143 §7.7.2, encoding -239): tells the
+ * client to render a cursor bitmap locally at whatever position it's
+ * already tracking pointer input from, rather than the server pushing
+ * pixels into the framebuffer at the pointer's location. x/y in the
+ * rect header are the cursor's hotspot, not a framebuffer position.
+ *
+ * `mask` is the validity bitmask in its exact wire form: one bit per
+ * pixel, most-significant-bit first within each row, each row padded
+ * to a whole byte (ceil(w/8) bytes/row, ceil(w/8)*h bytes total) -- a
+ * set bit paints `fg` (already in dst's wire pixel format) at that
+ * pixel and marks it opaque; a clear bit is transparent. Passing the
+ * mask already in wire form (rather than one byte per pixel) means it
+ * doubles as the trailing payload with no repacking.
+ *
+ * Header + w*h*bytespp(dst) pixel data + ceil(w/8)*h mask bytes;
+ * returns total bytes. Caller sizes `out` accordingly. */
+size_t rfb_encode_cursor(uint8_t *out, uint16_t hotspot_x, uint16_t hotspot_y,
+                         uint16_t w, uint16_t h, const uint8_t *mask,
+                         uint32_t fg, const rfb_pixfmt *dst);
+
 #endif /* AMIRFB_RFB_ENCODE_H */

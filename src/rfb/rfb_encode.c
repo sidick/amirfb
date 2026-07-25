@@ -61,3 +61,27 @@ size_t rfb_encode_rre_solid(uint8_t *out, uint16_t x, uint16_t y,
     n += rfb_pixfmt_bytespp(dst);
     return n;
 }
+
+size_t rfb_encode_cursor(uint8_t *out, uint16_t hotspot_x, uint16_t hotspot_y,
+                         uint16_t w, uint16_t h, const uint8_t *mask,
+                         uint32_t fg, const rfb_pixfmt *dst)
+{
+    size_t n = rfb_write_rect_header(out, hotspot_x, hotspot_y, w, h,
+                                     RFB_ENC_PSEUDO_CURSOR);
+    size_t bytespp = rfb_pixfmt_bytespp(dst);
+    size_t mask_row_bytes = ((size_t)w + 7) / 8;
+    size_t mask_bytes = mask_row_bytes * h;
+    uint16_t row, col;
+
+    for (row = 0; row < h; row++) {
+        const uint8_t *mask_row = mask + (size_t)row * mask_row_bytes;
+        for (col = 0; col < w; col++) {
+            int opaque = (mask_row[col / 8] >> (7 - (col % 8))) & 1;
+            rfb_pixfmt_pack_pixel(opaque ? fg : 0, dst, out + n);
+            n += bytespp;
+        }
+    }
+    memcpy(out + n, mask, mask_bytes);
+    n += mask_bytes;
+    return n;
+}

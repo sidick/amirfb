@@ -184,6 +184,63 @@ static void test_rre_solid_encode(void)
     CHECK(out[RFB_RECT_HEADER_LEN + 4] == 0x34 && out[RFB_RECT_HEADER_LEN + 5] == 0x12);
 }
 
+static void test_cursor_encode(void)
+{
+    rfb_pixfmt native, a8r8g8b8;
+    rfb_pixfmt_r5g6b5(&native);
+
+    /* 2x2, native 16bpp: top-left and bottom-right pixels opaque, the
+     * other two transparent. Row bytes: 1 (ceil(2/8)), MSB = column 0. */
+    {
+        uint8_t mask[2] = { 0x80 /* 10...... */, 0x40 /* 01...... */ };
+        uint8_t out[RFB_RECT_HEADER_LEN + 2 * 2 * 2 + 2];
+        size_t n = rfb_encode_cursor(out, 3, 4, 2, 2, mask, 0xF800, &native);
+
+        CHECK(n == sizeof(out));
+        CHECK(rfb_get_u16(out + 0) == 3 && rfb_get_u16(out + 2) == 4); /* hotspot x,y */
+        CHECK(rfb_get_u16(out + 4) == 2 && rfb_get_u16(out + 6) == 2); /* w,h */
+        CHECK((int32_t)rfb_get_u32(out + 8) == RFB_ENC_PSEUDO_CURSOR);
+
+        /* Pixel data: row-major, 2 bytes/pixel. */
+        CHECK(rfb_get_u16(out + RFB_RECT_HEADER_LEN + 0) == 0xF800); /* (0,0) opaque */
+        CHECK(rfb_get_u16(out + RFB_RECT_HEADER_LEN + 2) == 0x0000); /* (1,0) transparent */
+        CHECK(rfb_get_u16(out + RFB_RECT_HEADER_LEN + 4) == 0x0000); /* (0,1) transparent */
+        CHECK(rfb_get_u16(out + RFB_RECT_HEADER_LEN + 6) == 0xF800); /* (1,1) opaque */
+
+        /* Mask bytes pass through verbatim as the trailing payload. */
+        CHECK(out[RFB_RECT_HEADER_LEN + 8] == 0x80);
+        CHECK(out[RFB_RECT_HEADER_LEN + 9] == 0x40);
+    }
+
+    /* Width 10 (not a multiple of 8): 2 mask bytes/row, exercising the
+     * col/8 + 7-(col%8) bit addressing across a byte boundary. All 10
+     * columns opaque in row 0 -- top byte all-ones, second byte's
+     * top 2 bits set (columns 8,9), bottom 6 bits unused/zero. */
+    {
+        uint8_t mask[2] = { 0xFF, 0xC0 };
+        uint8_t out[RFB_RECT_HEADER_LEN + 10 * 1 * 2 + 2];
+        size_t n = rfb_encode_cursor(out, 0, 0, 10, 1, mask, 0x1234, &native);
+        int col;
+
+        CHECK(n == sizeof(out));
+        for (col = 0; col < 10; col++)
+            CHECK(rfb_get_u16(out + RFB_RECT_HEADER_LEN + (size_t)col * 2) == 0x1234);
+    }
+
+    /* 32bpp big-endian target: fg colour packed per dst's format, same
+     * as any other encoder. */
+    rfb_pixfmt_a8r8g8b8(&a8r8g8b8);
+    {
+        uint8_t mask[1] = { 0x80 };
+        uint8_t out[RFB_RECT_HEADER_LEN + 1 * 1 * 4 + 1];
+        size_t n = rfb_encode_cursor(out, 0, 0, 1, 1, mask, 0x00FF0000u, &a8r8g8b8);
+
+        CHECK(n == sizeof(out));
+        CHECK(rfb_get_u32(out + RFB_RECT_HEADER_LEN) == 0x00FF0000u);
+        CHECK(out[RFB_RECT_HEADER_LEN + 4] == 0x80); /* mask byte passed through */
+    }
+}
+
 int main(void)
 {
     test_wire_helpers();
@@ -193,6 +250,7 @@ int main(void)
     test_raw_encode();
     test_copyrect_and_update_header();
     test_rre_solid_encode();
+    test_cursor_encode();
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

@@ -138,6 +138,8 @@ struct conn {
     int pending_request;      /* an unanswered FramebufferUpdateRequest exists */
     int pending_incremental;  /* ...and it was incremental (defer if nothing dirty) */
     int first_update_pending; /* next answer must be a full baseline frame */
+    int cursor_sent;          /* the one-shot Cursor pseudo-rect has gone out */
+    int cursor_supported;     /* client's SetEncodings included -239 */
 };
 
 static int sock_write(void *ctx, const uint8_t *buf, size_t len)
@@ -157,6 +159,63 @@ static void on_set_pixel_format(void *ctx, const rfb_pixfmt *pf)
 {
     struct conn *c = ctx;
     c->pixfmt = *pf;
+}
+
+static void on_encodings(void *ctx, const int32_t *encodings, size_t count)
+{
+    struct conn *c = ctx;
+    size_t i;
+
+    c->cursor_supported = 0;
+    for (i = 0; i < count; i++) {
+        if (encodings[i] == RFB_ENC_PSEUDO_CURSOR) {
+            c->cursor_supported = 1;
+            break;
+        }
+    }
+}
+
+/* Stand-in cursor: we have no way to observe Intuition's actual pointer
+ * image (see docs/proposal.md's LockBitMap discussion and issue #28 --
+ * EnableSoftSprite is confirmed to never even be called on this board),
+ * so rather than chase that, this is a single fixed 16x16 shape shown via
+ * the Cursor pseudo-encoding (RFC 6143 SS7.7.2): the client renders it
+ * locally at whatever position it's already tracking its own pointer
+ * input from, which is a real, correct picture of "where the mouse is"
+ * even though it never reflects Intuition's real cursor graphic (e.g. an
+ * I-beam or busy pointer -- see issue #30, which tracks reading the
+ * actual configured Amiga pointer instead of this placeholder). Sent
+ * once per connection, not re-sent on change, since there's nothing to
+ * observe a change *of* yet.
+ *
+ * Silhouette (not colour -- rfb_encode_cursor is single-colour, and the
+ * real pointer is a 3-colour sprite) of the classic AmigaOS arrow: a
+ * blocky head, a one-pixel notch where it meets the shaft, then a thin
+ * diagonal tail. Derived from two independent photo references (a
+ * converted-to-X11-cursor blog post, and a print the user linked),
+ * both showing the same notch detail, then hand-smoothed onto a 16x16
+ * grid since the source photos are lossy JPEGs, not exact sprite data.
+ * Hotspot (0,0): the head's top-left corner is the actual click point. */
+#define AMIRFB_CURSOR_SIZE 16
+static const uint8_t g_cursor_mask[AMIRFB_CURSOR_SIZE * 2] = {
+    0xFE, 0x00, 0xFE, 0x00, 0xFE, 0x00, 0xFC, 0x00, 0xCC, 0x00, 0x18, 0x00,
+    0x0C, 0x00, 0x06, 0x00, 0x03, 0x00, 0x01, 0x80, 0x00, 0xC0, 0x00, 0x60,
+    0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+/* Encodes the one-shot cursor rect as an addition to an in-progress
+ * FramebufferUpdate message (caller has already written the header and
+ * accounted for it in nrects). Colour is black in whatever format the
+ * client negotiated -- always visible regardless of desktop colours. */
+static void amirfb_send_cursor_rect(struct conn *c)
+{
+    uint8_t buf[RFB_RECT_HEADER_LEN + AMIRFB_CURSOR_SIZE * AMIRFB_CURSOR_SIZE * 4
+                + AMIRFB_CURSOR_SIZE * 2];
+    uint32_t black = rfb_pixfmt_convert_pixel(0x0000, &c->pixfmt);
+    size_t n = rfb_encode_cursor(buf, 0, 0, AMIRFB_CURSOR_SIZE, AMIRFB_CURSOR_SIZE,
+                                 g_cursor_mask, black, &c->pixfmt);
+    sock_write(c, buf, n);
+    c->cursor_sent = 1;
 }
 
 /* Raw-encode (converting per the client's negotiated pixfmt if needed) an
@@ -246,9 +305,13 @@ static void amirfb_send_shadow_rect(struct conn *c, uint16_t x, uint16_t y,
 
 static void amirfb_send_full_frame(struct conn *c)
 {
+    int send_cursor = c->cursor_supported && !c->cursor_sent;
     uint8_t hdr[4];
-    sock_write(c, hdr, rfb_write_update_header(hdr, 1));
+
+    sock_write(c, hdr, rfb_write_update_header(hdr, (uint16_t)(send_cursor ? 2 : 1)));
     amirfb_send_shadow_rect(c, 0, 0, AMIRFB_FIXED_WIDTH, AMIRFB_FIXED_HEIGHT);
+    if (send_cursor)
+        amirfb_send_cursor_rect(c);
 }
 
 /* Encode one drained dirty_rec as its own rectangle within an
@@ -817,6 +880,7 @@ static void serve_connection(int fd)
     ops.on_pointer          = on_pointer;
     ops.on_set_pixel_format = on_set_pixel_format;
     ops.on_key              = on_key;
+    ops.on_encodings        = on_encodings;
 
     g_last_buttons = 0;
     memset(g_held_keys, 0, sizeof(g_held_keys));
@@ -827,6 +891,8 @@ static void serve_connection(int fd)
     c.pending_request     = 0;
     c.pending_incremental = 0;
     c.first_update_pending = 1;
+    c.cursor_sent          = 0;
+    c.cursor_supported     = 0;
     rfb_pixfmt_r5g6b5(&c.pixfmt);
     if (rfb_session_start(&sess, &cfg, &ops, &c) < 0) {
         KPrintF((CONST_STRPTR)"amirfb: serve_connection: rfb_session_start failed, fd=%ld\n",
