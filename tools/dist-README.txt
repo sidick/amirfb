@@ -1,0 +1,74 @@
+AmiRFB -- test build
+====================
+
+This is a work-in-progress build of AmiRFB, a Picasso96 card driver that
+serves the Amiga's display as a VNC (RFB) server over TCP/IP, plus
+keyboard/mouse input injection. It's shared for hands-on testing with
+someone who already knows their way around Amiga system setup -- this
+is NOT a polished release (no installer, no icons, no docs bundle).
+
+What's in this archive
+-----------------------
+  amirfb.card        The driver itself.
+  ScreenMode.prefs   A known-good ScreenMode prefs file that makes
+                      Workbench boot straight onto the driver's
+                      800x600/16-bit mode. Optional -- see step 3.
+  README.txt         This file.
+
+Prerequisites (assumed already set up on your end)
+---------------------------------------------------
+  - AmigaOS/Workbench 3.0 or later, 68020+ (real Amiga or an emulator
+    such as Amiberry). Tested through OS 3.2.
+  - Picasso96 already installed (the free 2.1b release is what this
+    was developed against; a fresh/stock rtg.library install is fine).
+  - A working bsdsocket.library-compatible TCP/IP stack (Roadshow,
+    AmiTCP, Miami, ...) with the machine reachable on your network.
+  - 8MB+ RAM recommended for the 800x600/16-bit mode this build is
+    fixed to (the shadow framebuffer alone is ~940KB).
+
+Install
+-------
+  1. Copy amirfb.card to Libs:Picasso96/
+  2. Reboot. P96 scans Libs:Picasso96/ for card drivers at boot, so a
+     newly-copied .card file needs a reboot to be picked up -- just
+     dropping the file in isn't enough on its own.
+  3. After rebooting, open Workbench's own Prefs/ScreenMode. You
+     should see a new mode entry from this driver (looks like
+     "amirfb : 800x600 16 bit colors" or similar -- board name is
+     "amirfb.card"). Select it and click:
+       - Use   to switch to it live, for that session only (easiest
+                way to try it out -- reboot or pick your old mode to
+                go back to normal).
+       - Save  to make Workbench boot directly onto it every time from
+                then on (this is what the included ScreenMode.prefs
+                does too -- see below). Only do this once you're happy
+                things work, since it changes your default boot screen.
+
+  Alternative to step 3's "Save": if you'd rather not drive the Prefs
+  editor yourself, just copy the included ScreenMode.prefs to
+  ENVARC:Sys/ScreenMode.prefs and reboot -- same effect, pre-made.
+  To undo it, delete that file (from another disk / the CLI if the
+  machine won't boot interactively for some reason) and reboot again.
+
+Connect
+-------
+  Point any VNC client at <the Amiga's IP address>:5900. No
+  authentication is implemented yet -- don't expose this port outside
+  a network you trust.
+
+  Known rough edges in this build:
+  - No mouse pointer graphic is drawn over VNC yet -- the cursor moves
+    correctly, you just won't see an arrow for it (this is a known,
+    open issue).
+  - Fixed at 800x600, 16-bit colour only -- no mode list/negotiation
+    yet.
+  - TigerVNC on macOS Retina displays has a known client-side scaling
+    bug (unrelated to this driver -- github.com/TigerVNC/tigervnc,
+    issue #805) that can make the picture look oddly anchored/sized;
+    try a different client if you hit that.
+
+Feedback
+--------
+  Whatever goes wrong (or right), let me know -- screenshots of
+  anything that looks corrupted are especially useful, along with
+  what you clicked/typed right before it happened.

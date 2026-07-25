@@ -27,7 +27,7 @@ DOCKER      ?= docker
 DOCKER_USER := --user "$(shell id -u):$(shell id -g)"
 AMIGA_GCC_IMAGE ?= stefanreinauer/amiga-gcc:latest
 
-.PHONY: all test test-emulator card card-docker clean
+.PHONY: all test test-emulator card card-docker test-lha clean
 
 all: test
 
@@ -74,6 +74,27 @@ card: | $(BUILD)
 # --- Same, via the pinned Docker toolchain (no local install needed) ---
 card-docker:
 	tools/amigacc make card
+
+# --- Package amirfb.card + a boot-onto-the-driver prefs template + a
+# plain-English README into a shareable .lha, for handing to a technical
+# friend to test with -- not an Aminet release (no installer, no icons:
+# whoever's testing it can sort icons out on the Amiga side themselves).
+# Uses card-docker (not plain `card`) so the .lha is reproducible without
+# needing a local m68k toolchain; the same Docker image also carries a
+# real archive-creating `lha` (the Homebrew one on macOS is Lhasa, which
+# is extract/list-only).
+DIST_DIR := $(BUILD)/AmiRFB-test
+DIST_LHA := $(BUILD)/AmiRFB-test.lha
+
+test-lha: card-docker
+	rm -rf $(DIST_DIR) $(DIST_LHA)
+	mkdir -p $(DIST_DIR)
+	cp $(BUILD)/amirfb.card $(DIST_DIR)/amirfb.card
+	cp tools/screenmode-amirfb-800x600-16bit.prefs $(DIST_DIR)/ScreenMode.prefs
+	cp tools/dist-README.txt $(DIST_DIR)/README.txt
+	tools/amigacc bash -c "cd $(BUILD) && lha a -q2 AmiRFB-test.lha \
+		AmiRFB-test/amirfb.card AmiRFB-test/ScreenMode.prefs AmiRFB-test/README.txt"
+	@echo "Wrote $(DIST_LHA)"
 
 clean:
 	rm -rf $(BUILD)
