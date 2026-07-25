@@ -69,11 +69,17 @@ don't relitigate) and `docs/implementation-plan.md` (phases, reused assets).
   `-ldebug`, `#include <clib/debug_protos.h>`), not a hand-rolled
   serial.device wrapper — it's the standard NDK mechanism and writes to
   the serial port at 9600 baud for free. Host side: the amiberry config
-  (`amirfb_p96_free.uae`, not in this repo) has `serial_port=TCP://`
-  permanently set, which listens on **`[::1]:1234` (IPv6 loopback
-  only** — `127.0.0.1` gets connection-refused). Verified live end-to-end
-  with `tools/probe/serialtest.c`. Do not use the `/wait` suffix
-  (`TCP:///wait`) — it SIGABRTs amiberry itself, a host-side amiberry bug.
+  (`amirfb_p96_free.uae`, not in this repo) has `serial_port=TCP://0.0.0.0:1234`
+  permanently set (the amiberry GUI writes this same explicit
+  `TCP://0.0.0.0:1234` form when you configure serial-to-TCP through its
+  settings panel; the bare `TCP://` we set by hand is equivalent —
+  empty host/port just defaults to `0.0.0.0:1234`). Listens on
+  **`[::1]:1234` (IPv6 loopback only** — `127.0.0.1` gets
+  connection-refused) despite the `0.0.0.0` in the config string.
+  Verified live end-to-end with `tools/probe/serialtest.c`. Do not add
+  the `/wait` suffix (the GUI's "wait for connection" option, producing
+  `TCP://0.0.0.0:1234/wait`) — it SIGABRTs amiberry itself, a host-side
+  amiberry bug.
 - **If amiberry hangs on launch after a prior crash/kill**, it's likely
   stuck in macOS's own "app quit unexpectedly, reopen windows?" modal
   (invisible in the log — `sample <pid>` shows
