@@ -122,20 +122,33 @@ def main():
 
         with socket.create_connection(("127.0.0.1", RFB_PORT), timeout=10) as sock:
             name = handshake(sock)
-            fb = request_full_update(sock)
 
-        # Not a hard failure: on a plain Workbench boot under free P96 2.1b,
-        # Workbench never automatically switches onto our board (a known,
-        # documented Kickstart-3.2-era limitation -- see
-        # docs/p1.4-workbench-on-board.md) -- only a manually-invoked test
-        # program (tools/probe/drawtest) puts real pixels there, which this
-        # headless script has no way to trigger. The protocol-level checks
-        # above (handshake, geometry, pixel format, full-frame retrieval of
-        # the right size) are the meaningful regression signal here.
+            # Our RFB server starts listening very early (during InitCard,
+            # well before Workbench's own LoadWB step actually applies
+            # ENVARC:Sys/ScreenMode.prefs later in boot -- see
+            # docs/p1.4-workbench-on-board.md's "FULL RESOLUTION" section),
+            # so the first frame(s) right after the port opens can catch the
+            # freshly-cleared arena before Workbench has switched onto our
+            # board. Retry for a few seconds before concluding it's actually
+            # blank rather than just early.
+            fb = request_full_update(sock)
+            content_deadline = time.time() + 15
+            while not any(b != 0 for b in fb) and time.time() < content_deadline:
+                time.sleep(2)
+                fb = request_full_update(sock)
+
+        # Not a hard failure: a provisioned VM (ENVARC:Sys/ScreenMode.prefs
+        # installed by tests/emulator/guest/startup.script) boots Workbench
+        # itself onto our board and this will be non-blank, but a
+        # never-provisioned VM boots with Workbench on the native display and
+        # a blank board, which is expected there, not a regression. The
+        # protocol-level checks above (handshake, geometry, pixel format,
+        # full-frame retrieval of the right size) are the meaningful
+        # regression signal either way.
         if not any(b != 0 for b in fb):
-            print("WARNING: framebuffer is all-zero -- expected on a plain "
-                  "Workbench boot (nothing has drawn onto our board yet); "
-                  "see docs/p1.4-workbench-on-board.md")
+            print("WARNING: framebuffer is all-zero -- expected on a "
+                  "never-provisioned VM (nothing has drawn onto our board "
+                  "yet); see docs/p1.4-workbench-on-board.md")
 
         print(f"emulator integration test passed: name={name!r}, {len(fb)} bytes")
         return 0

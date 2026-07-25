@@ -6,6 +6,22 @@ If EXISTS Source:build/amirfb.card
   Echo "amirfb: installed fresh amirfb.card from Source:build"
 EndIf
 
+; One-time provisioning: install our ScreenMode.prefs into ENVARC so
+; Workbench boots directly onto our board from the *next* boot onward
+; (not this one -- LoadWB reads ENV:/ENVARC: earlier in Startup-Sequence,
+; before User-Startup runs). Guarded so a deliberate later choice via the
+; interactive Prefs editor isn't clobbered on subsequent boots. This is a
+; real Saved-by-the-actual-GUI file, not hand-built -- verified live,
+; 2026-07-25: a from-scratch reboot with this exact file in place boots
+; straight to a full Workbench desktop on our board, zero manual steps
+; (see docs/p1.4-workbench-on-board.md).
+If NOT EXISTS ENVARC:Sys/ScreenMode.prefs
+  If EXISTS Source:tools/screenmode-amirfb-800x600-16bit.prefs
+    Copy >NIL: Source:tools/screenmode-amirfb-800x600-16bit.prefs ENVARC:Sys/ScreenMode.prefs
+    Echo "amirfb: installed ScreenMode.prefs -- our board is Workbench's default from next boot"
+  EndIf
+EndIf
+
 ; Opt-in post-boot diagnostic: only runs if the flag file exists (host
 ; drops/removes it directly via the directory-backed hard drive). Waits
 ; for the desktop to settle, then dumps open-screen state to a

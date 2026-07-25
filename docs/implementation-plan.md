@@ -240,34 +240,37 @@ one VNC client shows Workbench. No acceleration mapping, no input.
    developer-local `.uae` config (env var, never in git), waits for the
    RFB port, and drives it with a Python client (handshake assertions,
    full-frame update, non-blank-framebuffer sanity check as a soft
-   warning — a plain Workbench boot under free P96 2.1b never puts
-   Workbench on our board automatically, so blank content there is
-   expected, not a regression). Skips cleanly when the env var isn't
-   set — not runnable in hosted CI. Verified live against the real dev
-   VM: full pass, clean shutdown.
+   warning, not a hard requirement — a never-provisioned VM (no
+   `ENVARC:Sys/ScreenMode.prefs` yet, see below) boots with Workbench on
+   the native display and a blank board, which is expected there, not a
+   regression). Skips cleanly when the env var isn't set — not runnable
+   in hosted CI. Verified live against the real dev VM: full pass, clean
+   shutdown.
 
 Exit criterion (as stated in the proposal): `vncviewer amiga-host:5900`
-shows a live Workbench. **Achieved, literally, live** (2026-07-25): booted
-normally, opened `SYS:Prefs/ScreenMode` from the already-running
-Workbench, selected `amirfb:800x600 16bit`, hit Use — a real Python RFB
-client connected to port 5900 and read back 917,604/960,000 non-zero
-bytes, decoding to the actual live Workbench desktop (Prefs drawer
-window, title bar, memory-counter banner), byte-exact from our board's
-own framebuffer. See docs/p1.4-workbench-on-board.md's "CORRECTION"
-section — an earlier attempt to force this via
-`ENV:Sys/ScreenMode.prefs` at boot crashed and was wrongly diagnosed as a
-P96-version feature gate (V3.3.0+); it's actually narrower (a boot-timing
-issue specific to that forced-at-boot path), and doesn't block the
-interactive switch used above.
+shows a live Workbench. **Achieved with the strongest possible reading**
+(2026-07-25): a from-scratch, fully unattended VM boot (clean kill +
+relaunch, zero manual steps) shows a live Workbench desktop over VNC —
+943,680/960,000 non-zero framebuffer bytes read back over a real RFB
+connection, decoding to the actual Workbench desktop. Mechanism: a
+correctly-formed `ENVARC:Sys/ScreenMode.prefs` (Saved via the real
+`SYS:Prefs/ScreenMode` GUI, not hand-built — checked in as
+`tools/screenmode-amirfb-800x600-16bit.prefs`) makes our board
+Workbench's default screen mode on every subsequent boot via AmigaOS's
+normal `LoadWB` path; `tests/emulator/guest/startup.script` provisions
+it once (`IF NOT EXISTS` guard, so a later deliberate choice via the
+Prefs GUI isn't clobbered). See docs/p1.4-workbench-on-board.md's "FULL
+RESOLUTION" section — an earlier attempt at exactly this crashed and was
+wrongly diagnosed as a P96-version feature gate (V3.3.0+); the real
+cause was a bug in that attempt's hand-built prefs-file bytes, not any
+free-P96 limitation.
 
 Also verified live end-to-end (P1.3/P1.4 above, independent of the above):
 a manually-opened test screen on our board, with real graphics
 (`p96RectFill` colour bands) rendered by P96 into the board's actual
 on-board VRAM, read back byte-exact over RFB. The scripted harness
 (`make test-emulator`) gives a repeatable protocol-level regression check
-on top of both. "Boot directly onto our mode" (headless auto-boot with no
-manual ScreenMode step) remains open but is now a nice-to-have, not a
-blocker — tracked alongside issue #20's iComp P96 3.x retry.
+on top of both.
 
 ### Phase 2 — acceleration mapping + input (50–75h)
 
