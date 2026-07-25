@@ -86,6 +86,7 @@
 
 #include "amirfb_card.h"
 #include "../amiga/rfb_server.h"
+#include "version.h"
 
 /* SysBase/DOSBase: consumed by the <proto/exec.h>/<proto/dos.h> inline
  * call macros. Those headers only extern-declare the globals (expecting
@@ -102,7 +103,7 @@ struct DosLibrary *DOSBase;
 /* ---- identity ---------------------------------------------------------- */
 
 static const char LibName[]     = "amirfb.card";
-static const char LibIdString[] = "amirfb.card 0.1 (AmiRFB, Phase 1)\r\n";
+static const char LibIdString[] = AMIRFB_VERSTRING "\r\n";
 
 #define LIBVERSION  0
 #define LIBREVISION 1

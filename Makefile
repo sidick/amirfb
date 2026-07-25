@@ -13,7 +13,14 @@ CFLAGS  ?= -std=c99 -O2 -Wall -Wextra
 # 68020 is the P96 floor. Never add -malign-int: the BoardInfo ABI
 # requires default 2-byte m68k struct alignment.
 M68K_CC     ?= m68k-amigaos-gcc
-M68K_CFLAGS ?= -std=c99 -O2 -Wall -mcpu=68020 -noixemul -Iinclude/p96sdk -Isrc/rfb
+M68K_CFLAGS ?= -std=c99 -O2 -Wall -mcpu=68020 -noixemul -Iinclude/p96sdk -Isrc/rfb -I$(BUILD)
+
+# --- $VER: version string (AmigaOS convention: scanned straight out of the
+# binary by the Version/what commands, and doubles as the AUTOINIT
+# library's rt_IdString). dd.mm.yy per that same convention. Not a
+# formal release yet, so trace every build back to its commit; pass
+# RELEASE=1 to omit that suffix once a real release process exists. ---
+AMIRFB_VERSION := 0.1
 
 RFB_SRCS  := src/rfb/rfb_pixfmt.c src/rfb/rfb_encode.c src/rfb/rfb_session.c \
              src/rfb/dirty_queue.c src/rfb/tile_hash.c
@@ -27,7 +34,7 @@ DOCKER      ?= docker
 DOCKER_USER := --user "$(shell id -u):$(shell id -g)"
 AMIGA_GCC_IMAGE ?= stefanreinauer/amiga-gcc:latest
 
-.PHONY: all test test-emulator card card-docker test-lha clean
+.PHONY: all test test-emulator card card-docker test-lha version-header clean
 
 all: test
 
@@ -53,10 +60,23 @@ test: | $(BUILD)
 test-emulator:
 	python3 tests/emulator/run_emulator_test.py
 
+# Regenerated unconditionally (no tracked input file -- the git commit can
+# change between builds without anything else changing), so this is a
+# .PHONY recipe rather than a real file-existence-checked prerequisite.
+version-header: | $(BUILD)
+	@if [ "$(RELEASE)" = "1" ]; then \
+		trace=""; \
+	else \
+		trace=" git:$$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"; \
+	fi; \
+	printf '#define AMIRFB_VERSTRING "$$VER: amirfb.card %s (%s)%s"\n' \
+		"$(AMIRFB_VERSION)" "$$(date +%d.%m.%y)" "$$trace" \
+		> $(BUILD)/version.h
+
 # --- m68k: build the real amirfb.card AUTOINIT library ---
 # Links in the portable RFB core + the server task: the server process
 # spawned from InitCard shares this same resident code/data segment.
-card: | $(BUILD)
+card: version-header | $(BUILD)
 	$(M68K_CC) $(M68K_CFLAGS) -c src/card/amirfb_card.c -o $(BUILD)/amirfb_card.o
 	$(M68K_CC) $(M68K_CFLAGS) -c src/card/libstart.S -o $(BUILD)/libstart.o
 	$(M68K_CC) $(M68K_CFLAGS) -c src/amiga/rfb_server.c -o $(BUILD)/rfb_server.o
