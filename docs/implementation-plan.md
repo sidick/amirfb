@@ -246,9 +246,23 @@ one VNC client shows Workbench. No acceleration mapping, no input.
    set — not runnable in hosted CI. Verified live against the real dev
    VM: full pass, clean shutdown.
 
-Exit criterion: `vncviewer amiga-host:5900` shows a live Workbench —
-already demonstrated live end-to-end (P1.3 above); the scripted harness
-now gives a repeatable protocol-level regression check on top of that.
+Exit criterion (as stated in the proposal): `vncviewer amiga-host:5900`
+shows a live Workbench. **Not literally achieved yet** — Workbench never
+automatically switches onto our board under free P96 2.1b, a documented
+version limitation (in-screen mode switching didn't exist until P96
+V3.3.0; see docs/p1.4-workbench-on-board.md), tracked separately and not
+resolved this phase.
+
+What *is* verified live end-to-end (P1.3/P1.4 above): a manually-opened
+test screen on our board, with real graphics (`p96RectFill` colour bands)
+rendered by P96 into the board's actual on-board VRAM, read back
+byte-exact over a live RFB connection to a real client — the full driver
+→ board VRAM → RFB server → client pipeline, proven correct, just not
+with Workbench itself as the content. The scripted harness
+(`make test-emulator`) gives a repeatable protocol-level regression check
+on top of that. Retrying literal Workbench-on-board against the licensed
+iComp P96 3.x (which does support in-screen mode switching) is tracked in
+issue #20, not blocking Phase 1 closure.
 
 ### Phase 2 — acceleration mapping + input (50–75h)
 
