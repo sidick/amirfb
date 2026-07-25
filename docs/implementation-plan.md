@@ -172,6 +172,13 @@ one VNC client shows Workbench. No acceleration mapping, no input.
    push from the shadow — but the process structure and queue interface are
    laid down now so Phase 2 only swaps the "periodic full-frame" producer
    for the real ring buffer.
+   Boot integration uses the **stock P96 monitor binary** (decided — see
+   §7): the user's monitor icon carries `BOARDTYPE=amirfb` plus our custom
+   tooltypes (MAXMEM, MAXDEPTH, PORT, …), which the stock binary ignores
+   and our card reads for itself at InitCard time (monitor process context:
+   GetProgramName/GetProgramDir + icon.library; ENV:AmiRFB/ fallback).
+   `p96boot.c` remains a reference for understanding the boot sequence, not
+   something we ship.
 4. **P1.4 amiberry test config**: HDF with OS 3.2 + free P96 + stack;
    scripted boot; screenshot check via Python RFB client.
 
@@ -239,6 +246,15 @@ that exists).
   encoders and pacing at priority 0/−1; producer never blocks (coalesce,
   degrading to full-screen-dirty). Server is written against the queue
   interface as if external (standalone-daemon option preserved).
+- **Stock P96 monitor binary, no custom monitor program** (decided
+  2026-07-25, compatibility): the monitor icon carries BOARDTYPE=amirfb
+  plus our custom tooltypes, which the stock binary ignores (proven safe —
+  Avnc's FBWIDTH/FBHEIGHT precedent) and the .card reads for itself during
+  InitCard, with ENV:AmiRFB/ as fallback/mirror. Consequences: (a) P1.2
+  must verify InitCard's process context and icon reachability under the
+  free rtg.library; (b) we cannot redistribute iComp's monitor binary, so
+  install docs/Installer have the user duplicate an existing P96 monitor
+  file — exactly Avnc's install pattern.
 
 ## 8. Open questions / risks (tracked, not blocking scaffold)
 

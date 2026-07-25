@@ -30,14 +30,15 @@ Transferable facts:
   board, so per-depth files give a fixed wire format per board (no
   per-screen format switching in the server) and allow multiple
   simultaneous framebuffers (the AvncBoardX icons + BOARD tooltype).
-  Conclusion for us: single board with MAXMEM/MAXDEPTH tooltypes is viable —
-  ship our own monitor binary (pattern: p96-experiment p96boot.c) that
-  parses our tooltypes and hands config to the card. If a stock P96 monitor
-  icon is used instead (BOARDTYPE=amirfb), the stock binary ignores our
-  tooltypes, but the .card's InitCard runs synchronously in the monitor's
-  process context and can read the icon itself (GetProgramName +
-  icon.library), or fall back to the ENV: mirror. Verify both context
-  assumptions during P1.2.
+  Conclusion for us (decided 2026-07-25): single board with MAXMEM/MAXDEPTH
+  tooltypes, using the **stock P96 monitor binary** for compatibility — the
+  monitor icon carries BOARDTYPE=amirfb plus our custom tooltypes, which
+  the stock binary ignores and the .card reads for itself: InitCard runs
+  synchronously in the monitor's process context, so the card can locate
+  and read the icon (GetProgramName/GetProgramDir + icon.library), with
+  ENV:AmiRFB/ as fallback/mirror. Verify the context assumptions during
+  P1.2. Install pattern follows Avnc's: users duplicate an existing P96
+  monitor file (we cannot redistribute iComp's binary).
 - Monitor tooltypes: `FBWIDTH`/`FBHEIGHT` set framebuffer geometry; icon
   tooltypes on the server: `PORT` (5900+), `BOARD` (multi-framebuffer),
   `PASSWORD`/`EPASSWORD` (plaintext tooltype encrypted to EPASSWORD on
