@@ -67,6 +67,55 @@ Transferable facts:
   restriction our tile-hashing removes), any TCP/IP stack, ports 5900–5999
   often blocked by default in Amiga stacks (documentation point for us).
 
+## Live test session (dev VM, 2026-07-25)
+
+Ran beta6b end-to-end via the guest scripts in `tests/emulator/guest/`.
+
+**Confirms our architecture, on the exact target ABI.** `p96fb.card` +
+a renamed stock P96 monitor binary + custom icon tooltypes (FBID, FBWIDTH,
+FBHEIGHT, FBPIXEL) fully initialise under rtg.library 40.3945: `P96CheckBoards`
+reports Board 0 "P96fb", memory sized from the tooltypes (647,168 bytes ==
+FBWIDTH×FBHEIGHT×2), and exactly the FBPIXEL-listed formats (R5G5B5,
+R5G5B5PC, R5G6B5, R5G6B5PC). `ModeList` shows 640×480 at 15/16-bit. This is
+the stock-monitor + card-reads-its-own-tooltypes design (decided in #3)
+working on the real free-P96 baseline before we've written any of our own
+card code.
+
+**bsdsocket emulation confirmed working**: host TCP connections reach a
+guest listener (Avnc's port 5904) — the open question flagged for P1.4/#4 is
+answered.
+
+**Crash, reproducible:** connecting to Avnc's port while its board has no
+screen open hard-crashes the guest (frozen PC in ROM, SR=2708 → IPL7, same
+signature twice; the NOMMU tooltype made no difference). Plausible reading:
+period Avnc assumed a screen always exists once P96 is "up" (true on real
+hardware with a physical monitor cable) and dereferences something absent
+in the headless case — exactly the class of bug our driver must not
+inherit. Filed as a design reminder, not something to fix in 25-year-old
+freeware.
+
+**No crash, but no RFB greeting either** when a screen was open on *some*
+P96 board — however, `P96CheckBoards`/free-memory accounting on P96fb
+never moved, meaning the SDK's `OpenScreen.c` example (which sets no
+`P96SA_BoardName`/`P96SA_ModeID` tag) opened its screen on **Altais** — the
+VM's other registered board (real emulated Piccolo/DraCo hardware via
+amiberry's RTG support) — not on our virtual P96fb board. Two boards were
+registered simultaneously (`DEVS:Monitors` had `Altais` autoloaded at boot;
+`P96fb` was loaded manually mid-session from `SYS:Storage/Monitors`), and
+p96OpenScreenTags's default mode search evidently preferred Altais. This
+is a config artefact of testing Avnc's board alongside the VM's default
+board, not a finding about Avnc itself — inconclusive on whether a screen
+open *on Avnc's own board* prevents the crash.
+
+**Net effect for us:** the stock-monitor architecture question this study
+was chartered to answer is answered, conclusively, in our favour. Further
+crash-chasing on a barely-documented 2000 beta is not a good use of time;
+the crash-on-no-screen datum is banked as a design reminder for our own
+`.card`, and full resolution (does a *targeted* screen on Avnc's own board
+avoid the crash?) is deferred — pick up only if it recurs against our own
+driver, where we'll have full visibility and no ambiguity about which
+board a screen landed on.
+
 ## Not yet done
 
 - Run beta6b under amiberry (needs 040/060+MMU config — note JIT/MMU
