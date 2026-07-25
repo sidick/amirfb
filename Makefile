@@ -16,7 +16,10 @@ M68K_CC     ?= m68k-amigaos-gcc
 M68K_CFLAGS ?= -std=c99 -O2 -Wall -mcpu=68020 -noixemul -Iinclude/p96sdk -Isrc/rfb
 
 RFB_SRCS  := src/rfb/rfb_pixfmt.c src/rfb/rfb_encode.c src/rfb/rfb_session.c
-CARD_SRCS := src/card/amirfb_card.c
+CARD_SRCS := src/card/libstart.S src/card/amirfb_card.c
+
+# amirfb.card is an Exec AUTOINIT library, not a program: no C runtime.
+LIBLDFLAGS := -noixemul -mcpu=68020 -nostartfiles -nostdlib
 
 DOCKER      ?= docker
 DOCKER_USER := --user "$(shell id -u):$(shell id -g)"
@@ -38,10 +41,11 @@ test: | $(BUILD)
 	$(BUILD)/test_session
 	python3 tests/host/loopback_test.py $(BUILD)/loopback_server
 
-# --- m68k: compile-check the card skeleton and portable core ---
-# Objects only until the library wrapper (ROMTag + vectors) exists (P1.2).
+# --- m68k: build the real amirfb.card AUTOINIT library ---
 card: | $(BUILD)
-	$(M68K_CC) $(M68K_CFLAGS) -c $(CARD_SRCS) -o $(BUILD)/amirfb_card.o
+	$(M68K_CC) $(M68K_CFLAGS) -c src/card/amirfb_card.c -o $(BUILD)/amirfb_card.o
+	$(M68K_CC) $(M68K_CFLAGS) -c src/card/libstart.S -o $(BUILD)/libstart.o
+	$(M68K_CC) $(LIBLDFLAGS) -Iinclude/p96sdk -o $(BUILD)/amirfb.card $(BUILD)/libstart.o $(BUILD)/amirfb_card.o
 	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/rfb_pixfmt.c -o $(BUILD)/rfb_pixfmt.o
 	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/rfb_encode.c -o $(BUILD)/rfb_encode.o
 	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/rfb_session.c -o $(BUILD)/rfb_session.o

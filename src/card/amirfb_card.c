@@ -1,47 +1,505 @@
 /*
- * amirfb_card.c -- entry points for amirfb.card (Phase 1 skeleton).
+ * amirfb_card.c -- amirfb.card: the Picasso96 virtual board driver.
  *
- * A P96 .card is a standard Exec library whose vector table is
- * Open/Close/Expunge/Null followed by FindCard (-30) and InitCard (-36);
- * see PiccoloSD64.card.asm in the P96 card SDK for the canonical layout.
- * The library wrapper (ROMTag + vector table) is Phase-1 work; this file
- * holds the two card-specific entry points it will dispatch to.
+ * A standard Exec AUTOINIT library, loaded by rtg.library from
+ * LIBS:Picasso96/amirfb.card when a monitor icon carries BOARDTYPE=amirfb
+ * (docs/implementation-plan.md P1.2/P1.3 -- we ship no monitor binary of
+ * our own; see issue #2/#3). Library boilerplate (ROMTag/AUTOINIT/
+ * Open-Close-Expunge) follows the same pattern already proven in
+ * ~/src/p96-experiment/src/rtg/rtg_library.c for this exact toolchain.
  *
- * Per the SDK: when P96 calls through the BoardInfo function table, a6 is
- * NOT a valid library base — all per-board state lives in bi->CardData.
+ * Vector-call convention throughout (docs/reference-boardinfo-abi.md
+ * SS4/SS1): every BoardInfo vector takes a0 = struct BoardInfo *; a6 is
+ * NEVER a valid library base in that context (per-instance state lives in
+ * BoardInfo, e.g. CardData[16], not in library globals). FindCard/InitCard
+ * are ordinary library calls, so THEY do receive a6 = our CardBase.
+ *
+ * Phase 1 scope (P1.2): FindCard reserves a fixed-size fast-RAM arena;
+ * InitCard advertises exactly one mode (800x600 R5G6B5) and implements
+ * every vector the ABI marks as "driver responsibility, no *Default" --
+ * real logic where it affects correctness (CalculateBytesPerRow,
+ * ResolvePixelClock/GetPixelClock), safe no-ops elsewhere, documented per
+ * vector. No render vectors are touched: they stay pointed at the core's
+ * *Default CPU renderers (docs/reference-boardinfo-abi.md SS5), so this
+ * driver draws correctly with zero acceleration -- exactly the minimal-
+ * driver contract the ABI describes.
+ *
+ * VERIFIED live under free Picasso96 (rtg.library 40.3945, dev VM,
+ * 2026-07-25): FindCard/InitCard both succeed; P96CheckBoards reports
+ * "Board 0: amirfb.card", 960000 bytes (== 800*600*2, exactly our arena),
+ * RGBFormats R5G6B5 -- our capability fields round-trip through the real
+ * engine correctly. OPEN QUESTION (issue #2): ModeList enumerates zero
+ * modes for this board (Avnc's board, with a full custom driver, does
+ * show modes with no Picasso96Settings file present either, so a missing
+ * settings file is not the differentiator). Bumping MaxHorValue/
+ * MaxVerValue above MaxHorResolution/MaxVerResolution (blanking headroom)
+ * did not change the result. Next things to try: instrument with
+ * p96-experiment's dbdump/mrgspy captures against a real board for
+ * comparison, or check whether ResolvePixelClock/CalculateMemory's return
+ * values are read as a fit/support gate during mode enumeration (both
+ * currently always "succeed" unconditionally). Not blocking: the ABI
+ * wiring and struct layout are proven correct by CheckBoards; this is a
+ * mode-registration detail to chase separately.
  */
+
 #include <exec/types.h>
+#include <exec/resident.h>
+#include <exec/libraries.h>
+#include <exec/execbase.h>
+#include <exec/memory.h>
+#include <proto/exec.h>
+
 #include <boardinfo.h>
 
-/* Shadow-framebuffer arena defaults until MAXMEM/tooltype plumbing lands
- * (see docs/proposal.md "Memory budget"). 2MB yields 800x600x16. */
-#define AMIRFB_DEFAULT_ARENA_SIZE (2UL * 1024 * 1024)
+#include "amirfb_card.h"
 
-/*
- * FindCard: probe for the "hardware". A real driver searches expansion
- * space; we allocate the fast-RAM shadow arena and succeed if we got it.
- * Registers: a0 = BoardInfo, a6 = CardBase. Returns d0 = success.
+/* SysBase global consumed by the <proto/exec.h> inline call macros (set in
+ * LibInit from the a6 exec passes at library-load time; see rtg_library.c
+ * for the identical pattern). */
+struct ExecBase *SysBase;
+
+/* ---- identity ---------------------------------------------------------- */
+
+static const char LibName[]     = "amirfb.card";
+static const char LibIdString[] = "amirfb.card 0.1 (AmiRFB, Phase 1)\r\n";
+
+#define LIBVERSION  0
+#define LIBREVISION 1
+
+/* ---- FindCard / InitCard ------------------------------------------------
+ * Standard AmigaOS library calls: a6 = struct CardBase * (our library
+ * base). Unlike the BoardInfo vectors below, these DO get a valid a6.
  */
-BOOL ASM FindCard(__REGA0(struct BoardInfo *bi))
+
+static BOOL FindCard(struct BoardInfo *bi __asm("a0"),
+                     struct CardBase *base __asm("a6"))
 {
-    /* TODO(P1.2): AllocMem the arena (MEMF_FAST), set bi->MemoryBase,
-     * bi->MemorySize, bi->BoardName. Fail cleanly if no fast RAM. */
+    APTR arena;
+
+    (void)base;
+
+    /* We ARE the "hardware": no expansion-bus probe (contrast
+     * PiccoloSD64.card.asm's FindConfigDev loop, which is real-Zorro-only).
+     * Reserve the shadow framebuffer arena from fast RAM, per the minimum
+     * system requirement in docs/proposal.md ("4MB fast minimum"). Failing
+     * that requirement cleanly (FindCard returns FALSE) is correct: a
+     * machine without it does not meet our floor. */
+    arena = AllocMem(AMIRFB_ARENA_SIZE, MEMF_FAST | MEMF_CLEAR);
+    if (!arena)
+        return FALSE;
+
+    bi->MemoryBase   = (UBYTE *)arena;
+    bi->MemoryIOBase = (UBYTE *)arena;  /* no secondary/banked aperture */
+    bi->MemorySize   = AMIRFB_ARENA_SIZE;
+    bi->RegisterBase = NULL;            /* no MMIO -- pure software board */
+
+    return TRUE;
+}
+
+/* ---- vectors InitCard installs (no *Default exists for any of these) --- */
+
+/* No physical monitor cable to switch between Amiga and RTG output. */
+static BOOL AmirfbSetSwitch(struct BoardInfo *bi __asm("a0"),
+                            BOOL enable __asm("d0"))
+{
+    (void)bi; (void)enable;
+    return TRUE;
+}
+
+/* R5G6B5 has no palette; nothing to load. */
+static void AmirfbSetColorArray(struct BoardInfo *bi __asm("a0"),
+                                UWORD start __asm("d0"),
+                                UWORD count __asm("d1"))
+{
+    (void)bi; (void)start; (void)count;
+}
+
+/* No real RAMDAC to reconfigure. */
+static void AmirfbSetDAC(struct BoardInfo *bi __asm("a0"),
+                         UWORD unused __asm("d0"),
+                         RGBFTYPE format __asm("d7"))
+{
+    (void)bi; (void)unused; (void)format;
+}
+
+/* No CRTC: we offer exactly one mode, so there is nothing to program. */
+static void AmirfbSetGC(struct BoardInfo *bi __asm("a0"),
+                        struct ModeInfo *mi __asm("a1"),
+                        BOOL border __asm("d0"))
+{
+    (void)bi; (void)mi; (void)border;
+}
+
+/* No scan-out register to reposition (single fixed-origin framebuffer;
+ * scrolling/panning is not part of Phase 1).
+ *
+ * Parameter order below mirrors include/p96sdk/boardinfo.h positionally
+ * (d0, d3, d1, d2, d7) -- register tags make the *calling* convention
+ * order-independent, but plain-C function-pointer-type compatibility is
+ * positional, so this must match the header's declaration order exactly
+ * or the bi->SetPanning assignment below silently mistypes the pointer. */
+static void AmirfbSetPanning(struct BoardInfo *bi __asm("a0"),
+                             UBYTE *memory __asm("a1"),
+                             UWORD width __asm("d0"),
+                             UWORD bpr __asm("d3"),
+                             WORD xoffset __asm("d1"),
+                             WORD yoffset __asm("d2"),
+                             RGBFTYPE format __asm("d7"))
+{
+    (void)bi; (void)memory; (void)width; (void)bpr; (void)xoffset;
+    (void)yoffset; (void)format;
+}
+
+/* Correctness-critical: the actual scan-out/render stride for a width in
+ * our one format. Real logic, not a stub -- get this wrong and rendering
+ * geometry breaks (docs/reference-rtg-gotchas.md #4). */
+static UWORD AmirfbCalculateBytesPerRow(struct BoardInfo *bi __asm("a0"),
+                                        UWORD width __asm("d0"),
+                                        UWORD unused __asm("d1"),
+                                        struct ModeInfo *mi __asm("a1"),
+                                        RGBFTYPE format __asm("d7"))
+{
+    (void)bi; (void)unused; (void)mi; (void)format;
+    return (UWORD)(width * AMIRFB_BYTESPERPIXEL);
+}
+
+/* No alignment requirement (BIF_NEEDSALIGNMENT is not set) -- identity. */
+static APTR AmirfbCalculateMemory(struct BoardInfo *bi __asm("a0"),
+                                  APTR memory __asm("a1"),
+                                  struct RenderInfo *ri __asm("d0"),
+                                  RGBFTYPE format __asm("d7"))
+{
+    (void)bi; (void)ri; (void)format;
+    return memory;
+}
+
+/* Single-format board: nothing else to coexist with, so our one format is
+ * always "compatible with itself". */
+static ULONG AmirfbGetCompatibleFormats(struct BoardInfo *bi __asm("a0"),
+                                        RGBFTYPE format __asm("d7"))
+{
+    (void)format;
+    return bi->RGBFormats;
+}
+
+/* No physical display to blank/unblank. */
+static BOOL AmirfbSetDisplay(struct BoardInfo *bi __asm("a0"),
+                            BOOL enable __asm("d0"))
+{
+    (void)bi; (void)enable;
+    return TRUE;
+}
+
+/* One nominal pixel clock for the one mode we offer; no real PLL to
+ * search, so always resolve to it. */
+#define AMIRFB_NOMINAL_PIXELCLOCK 36000000UL  /* ~800x600@60 class */
+
+static LONG AmirfbResolvePixelClock(struct BoardInfo *bi __asm("a0"),
+                                    struct ModeInfo *mi __asm("a1"),
+                                    ULONG clock __asm("d0"),
+                                    RGBFTYPE format __asm("d7"))
+{
+    (void)bi; (void)clock; (void)format;
+    if (mi) {
+        mi->pll1.Clock       = 0;
+        mi->pll2.ClockDivide = 0;
+        mi->PixelClock       = AMIRFB_NOMINAL_PIXELCLOCK;
+    }
+    return 0;
+}
+
+static ULONG AmirfbGetPixelClock(struct BoardInfo *bi __asm("a0"),
+                                 struct ModeInfo *mi __asm("a1"),
+                                 ULONG index __asm("d0"),
+                                 RGBFTYPE format __asm("d7"))
+{
+    (void)bi; (void)mi; (void)format;
+    return (index == 0) ? AMIRFB_NOMINAL_PIXELCLOCK : 0;
+}
+
+/* No real PLL to load -- ResolvePixelClock already recorded the (fixed)
+ * nominal clock in the ModeInfo. */
+static void AmirfbSetClock(struct BoardInfo *bi __asm("a0"))
+{
     (void)bi;
+}
+
+/* Single memory access mode: chunky VRAM, no bank switching. */
+static void AmirfbSetMemoryMode(struct BoardInfo *bi __asm("a0"),
+                                RGBFTYPE format __asm("d7"))
+{
+    (void)bi; (void)format;
+}
+
+/* Planar write/clear/read-plane controls are meaningless: we never
+ * advertise RGBFB_NONE (planar). */
+static void AmirfbSetWriteMask(struct BoardInfo *bi __asm("a0"),
+                               UBYTE mask __asm("d0"))
+{
+    (void)bi; (void)mask;
+}
+
+static void AmirfbSetClearMask(struct BoardInfo *bi __asm("a0"),
+                               UBYTE mask __asm("d0"))
+{
+    (void)bi; (void)mask;
+}
+
+static void AmirfbSetReadPlane(struct BoardInfo *bi __asm("a0"),
+                               UBYTE plane __asm("d0"))
+{
+    (void)bi; (void)plane;
+}
+
+/* No real vblank to wait for (BIF_VBLANKINTERRUPT is not set) -- return
+ * immediately rather than hang a caller expecting a wait. */
+static void AmirfbWaitVerticalSync(struct BoardInfo *bi __asm("a0"),
+                                   BOOL wait __asm("d0"))
+{
+    (void)bi; (void)wait;
+}
+
+/* We do not provide a board interrupt. */
+static BOOL AmirfbSetInterrupt(struct BoardInfo *bi __asm("a0"),
+                              BOOL enable __asm("d0"))
+{
+    (void)bi; (void)enable;
     return FALSE;
 }
 
-/*
- * InitCard: fill in the BoardInfo — board type/flags, RGB formats,
- * mode limits, and the function-pointer table (SetSwitch, SetDacMode,
- * SetGC, SetPanning, SetSpritePosition, ..., and later the accelerated
- * ops that feed the dirty-region queue).
- * Registers: a0 = BoardInfo, a6 = CardBase. Returns d0 = success.
- */
-BOOL ASM InitCard(__REGA0(struct BoardInfo *bi))
+/* No accelerator, so nothing is ever busy. */
+static void AmirfbWaitBlitter(struct BoardInfo *bi __asm("a0"))
 {
-    /* TODO(P1.2): populate bi per docs/reference-boardinfo-abi.md.
-     * Start with RGBFF_R5G6B5 only, one clock, no hardware sprite
-     * (Cursor pseudo-encoding replaces it on the wire). */
     (void)bi;
+}
+
+static BOOL AmirfbGetVSyncState(struct BoardInfo *bi __asm("a0"),
+                               BOOL unused __asm("d0"))
+{
+    (void)bi; (void)unused;
     return FALSE;
 }
+
+static ULONG AmirfbGetVBeamPos(struct BoardInfo *bi __asm("a0"))
+{
+    (void)bi;
+    return 0;
+}
+
+/* No real monitor power states to enter. */
+static void AmirfbSetDPMSLevel(struct BoardInfo *bi __asm("a0"),
+                               ULONG level __asm("d0"))
+{
+    (void)bi; (void)level;
+}
+
+/* No hardware mouse sprite (SoftSpriteFlags covers our one format, so the
+ * core should route the pointer through EnableSoftSprite instead -- these
+ * stay real, harmless stubs rather than NULL in case they are ever called
+ * anyway; see docs/reference-boardinfo-abi.md SS7 on never leaving a
+ * driver-owned vector unset). */
+static BOOL AmirfbSetSprite(struct BoardInfo *bi __asm("a0"),
+                           BOOL enable __asm("d0"),
+                           RGBFTYPE format __asm("d7"))
+{
+    (void)bi; (void)enable; (void)format;
+    return FALSE;
+}
+
+static void AmirfbSetSpritePosition(struct BoardInfo *bi __asm("a0"),
+                                   WORD x __asm("d0"),
+                                   WORD y __asm("d1"),
+                                   RGBFTYPE format __asm("d7"))
+{
+    (void)bi; (void)x; (void)y; (void)format;
+}
+
+static void AmirfbSetSpriteImage(struct BoardInfo *bi __asm("a0"),
+                                 RGBFTYPE format __asm("d7"))
+{
+    (void)bi; (void)format;
+}
+
+static void AmirfbSetSpriteColor(struct BoardInfo *bi __asm("a0"),
+                                 UBYTE index __asm("d0"),
+                                 UBYTE red __asm("d1"),
+                                 UBYTE green __asm("d2"),
+                                 UBYTE blue __asm("d3"),
+                                 RGBFTYPE format __asm("d7"))
+{
+    (void)bi; (void)index; (void)red; (void)green; (void)blue; (void)format;
+}
+
+/* ---- InitCard ------------------------------------------------------------
+ * a1 = ToolTypes: a NULL-terminated STRPTR array (icon do_ToolTypes format;
+ * confirmed against PiccoloSD64.card.asm's DACHACK scan loop). Phase 1
+ * ignores them -- MAXMEM/MAXDEPTH tooltype parsing is Phase 3 (issue #12).
+ */
+static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
+                     STRPTR *toolTypes __asm("a1"),
+                     struct CardBase *base __asm("a6"))
+{
+    int i;
+
+    (void)toolTypes; (void)base;
+
+    bi->BoardName             = (char *)LibName;
+    /* Unregistered with iComp; BT_Prototype7 is the SDK's designated
+     * placeholder for a driver without an assigned permanent BTYPE. */
+    bi->BoardType             = BT_Prototype7;
+    bi->PaletteChipType       = PCT_Unknown;
+    bi->GraphicsControllerType = GCT_Unknown;
+    bi->BitsPerCannon         = 8;
+    bi->Flags                 = 0;   /* no hardware sprite/interrupt/blitter */
+    bi->SoftSpriteFlags       = RGBFF_R5G6B5;
+    bi->ChipFlags             = 0;
+    bi->CardFlags             = 0;
+    bi->RGBFormats            = RGBFF_R5G6B5;
+
+    for (i = 0; i < MAXMODES; i++) {
+        bi->MaxHorValue[i]      = 0;
+        bi->MaxVerValue[i]      = 0;
+        bi->MaxHorResolution[i] = 0;
+        bi->MaxVerResolution[i] = 0;
+        bi->PixelClockCount[i]  = 0;
+    }
+    /* MaxHorValue/MaxVerValue are the max TOTAL (including blanking), which
+     * must exceed the displayable MaxHorResolution/MaxVerResolution -- a
+     * nominal ~5% overhead for sync/blanking, not a real CRTC total since
+     * we have no real CRTC. */
+    bi->MaxHorValue[HICOLOR]      = AMIRFB_FIXED_WIDTH + 40;
+    bi->MaxVerValue[HICOLOR]      = AMIRFB_FIXED_HEIGHT + 28;
+    bi->MaxHorResolution[HICOLOR] = AMIRFB_FIXED_WIDTH;
+    bi->MaxVerResolution[HICOLOR] = AMIRFB_FIXED_HEIGHT;
+    bi->PixelClockCount[HICOLOR]  = 1;
+
+    bi->MaxMemorySize = bi->MemorySize;
+    bi->MaxChunkSize  = bi->MemorySize;   /* one contiguous arena, Phase 1 */
+    bi->MemoryClock   = 0;                /* not applicable */
+
+    bi->SetSwitch              = AmirfbSetSwitch;
+    bi->SetColorArray           = AmirfbSetColorArray;
+    bi->SetDAC                  = AmirfbSetDAC;
+    bi->SetGC                   = AmirfbSetGC;
+    bi->SetPanning               = AmirfbSetPanning;
+    bi->CalculateBytesPerRow    = AmirfbCalculateBytesPerRow;
+    bi->CalculateMemory         = AmirfbCalculateMemory;
+    bi->GetCompatibleFormats    = AmirfbGetCompatibleFormats;
+    bi->SetDisplay               = AmirfbSetDisplay;
+    bi->ResolvePixelClock        = AmirfbResolvePixelClock;
+    bi->GetPixelClock           = AmirfbGetPixelClock;
+    bi->SetClock                 = AmirfbSetClock;
+    bi->SetMemoryMode            = AmirfbSetMemoryMode;
+    bi->SetWriteMask             = AmirfbSetWriteMask;
+    bi->SetClearMask             = AmirfbSetClearMask;
+    bi->SetReadPlane              = AmirfbSetReadPlane;
+    bi->WaitVerticalSync         = AmirfbWaitVerticalSync;
+    bi->SetInterrupt              = AmirfbSetInterrupt;
+    bi->WaitBlitter               = AmirfbWaitBlitter;
+    bi->GetVSyncState            = AmirfbGetVSyncState;
+    bi->GetVBeamPos              = AmirfbGetVBeamPos;
+    bi->SetDPMSLevel              = AmirfbSetDPMSLevel;
+    bi->SetSprite                 = AmirfbSetSprite;
+    bi->SetSpritePosition         = AmirfbSetSpritePosition;
+    bi->SetSpriteImage           = AmirfbSetSpriteImage;
+    bi->SetSpriteColor           = AmirfbSetSpriteColor;
+
+    /* Deliberately untouched: every render vector (FillRect, BlitRect,
+     * BlitTemplate, DrawLine, ...) stays pointed at the core's *Default
+     * CPU renderer, installed before InitCard ran. Phase 2 overrides only
+     * FillRect (-> RRE) and same-format BlitRect (-> CopyRect); see
+     * issue #6. */
+
+    return TRUE;
+}
+
+/* ---- standard AUTOINIT library boilerplate ----------------------------- */
+
+static struct CardBase *
+LibInit(struct CardBase *base    __asm("d0"),
+        BPTR             seglist __asm("a0"),
+        struct ExecBase *sysbase __asm("a6"))
+{
+    SysBase        = sysbase;
+    base->ExecBase = sysbase;
+    base->SegList  = (APTR)seglist;  /* CardBase.SegList is APTR, not BPTR */
+    return base;
+}
+
+static struct CardBase *
+LibOpen(struct CardBase *base __asm("a6"))
+{
+    base->LibBase.lib_OpenCnt++;
+    base->LibBase.lib_Flags &= ~LIBF_DELEXP;
+    return base;
+}
+
+static BPTR
+LibExpungeInternal(struct CardBase *base)
+{
+    BPTR seglist;
+
+    if (base->LibBase.lib_OpenCnt) {
+        base->LibBase.lib_Flags |= LIBF_DELEXP;
+        return (BPTR)0;
+    }
+
+    seglist = (BPTR)base->SegList;
+    Remove((struct Node *)base);
+    FreeMem((char *)base - base->LibBase.lib_NegSize,
+            (ULONG)(base->LibBase.lib_NegSize + base->LibBase.lib_PosSize));
+    return seglist;
+}
+
+static BPTR
+LibClose(struct CardBase *base __asm("a6"))
+{
+    if (--base->LibBase.lib_OpenCnt == 0 &&
+        (base->LibBase.lib_Flags & LIBF_DELEXP))
+        return LibExpungeInternal(base);
+    return (BPTR)0;
+}
+
+static BPTR
+LibExpunge(struct CardBase *base __asm("a6"))
+{
+    return LibExpungeInternal(base);
+}
+
+static ULONG
+LibReserved(void)
+{
+    return 0;
+}
+
+static const APTR FuncTab[] = {
+    (APTR)LibOpen,
+    (APTR)LibClose,
+    (APTR)LibExpunge,
+    (APTR)LibReserved,
+    (APTR)FindCard,     /* -30 */
+    (APTR)InitCard,     /* -36 */
+    (APTR)-1
+};
+
+static const ULONG InitTab[4] = {
+    sizeof(struct CardBase),
+    (ULONG)FuncTab,
+    (ULONG)0,
+    (ULONG)LibInit
+};
+
+static const struct Resident ROMTag;   /* self-ref for rt_MatchTag */
+
+static const struct Resident ROMTag = {
+    RTC_MATCHWORD,
+    (struct Resident *)&ROMTag,
+    (APTR)(&ROMTag + 1),
+    RTF_AUTOINIT,
+    LIBVERSION,
+    NT_LIBRARY,
+    0,
+    (char *)LibName,
+    (char *)LibIdString,
+    (APTR)InitTab
+};

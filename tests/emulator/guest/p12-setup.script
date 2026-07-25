@@ -1,0 +1,6 @@
+; P1.2 test setup: install amirfb.card + our monitor icon (BOARDTYPE=amirfb)
+; and probe it with the P96 SDK example tools. Idempotent.
+Copy >NIL: Source:build/amirfb.card LIBS:Picasso96/
+Copy >NIL: Source:build/out/AmiRFBMon SYS:Storage/Monitors/
+Copy >NIL: Source:build/out/AmiRFBMon.info SYS:Storage/Monitors/
+Echo "amirfb.card + AmiRFBMon monitor staged"

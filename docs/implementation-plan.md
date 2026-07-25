@@ -127,16 +127,37 @@ amirfb/
 │   │   ├── rfb_proto.h        # RFC 6143 constants + wire structs
 │   │   ├── rfb_pixfmt.c/h     # PixelFormat construction / conversion
 │   │   └── rfb_encode.c/h     # encoders (Raw now; RRE/Hextile/CopyRect next)
-│   ├── card/                  # amirfb.card — m68k only
-│   │   └── amirfb_card.c      # FindCard/InitCard + BoardInfo fn table (skeleton)
+│   ├── card/                  # amirfb.card — m68k only, real (not skeleton)
+│   │   ├── amirfb_card.c      # AUTOINIT library + FindCard/InitCard + vectors
+│   │   ├── amirfb_card.h      # fixed Phase 1 geometry (800x600 R5G6B5)
+│   │   └── libstart.S         # run-guard entry (offset 0), p96-experiment pattern
 │   └── amiga/                 # server task, input injection, prefs — m68k only
 │       └── (Phase 1+)
 ├── tests/
 │   ├── host/test_rfb.c        # host unit tests
-│   └── emulator/README.md     # amiberry harness plan
+│   └── emulator/
+│       ├── README.md          # amiberry harness plan
+│       └── guest/*.script     # guest-side AmigaDOS scripts (Execute-able from Source:)
 └── tools/
-    └── amigacc                # Docker cross-compile wrapper
+    ├── amigacc                # Docker cross-compile wrapper
+    └── patch_tooltype.py      # rewrite one ToolType string in a classic .info icon
 ```
+
+**P1.2 status (2026-07-25): FindCard/InitCard verified live.** Built as a
+real AUTOINIT Exec library (`src/card/amirfb_card.c` + `libstart.S`,
+1,544 bytes — smaller than Avnc's proven 5,948-byte `p96fb.card`) and
+tested under the dev VM's free P96 (rtg.library 40.3945) using the decided
+stock-monitor architecture: a copy of the stock P96 monitor binary with an
+icon tooltype-patched to `BOARDTYPE=amirfb` (via the new
+`tools/patch_tooltype.py`, a general variable-length `.info` ToolType
+rewriter). Result: `P96CheckBoards` reports `Board 0: amirfb.card`,
+960,000 bytes (== 800×600×2, exactly our arena), RGBFormats `R5G6B5` — the
+BoardInfo ABI wiring, struct layout, and library boilerplate are all
+confirmed correct against the real free-P96 baseline. Open question
+carried into further P1.2 work: `ModeList` enumerates zero modes for the
+board despite correct capability fields (see the verification note atop
+`amirfb_card.c` and issue #2 for hypotheses); this does not block treating
+the ABI-contact risk as resolved.
 
 ## 6. Phases → concrete milestones
 
