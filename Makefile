@@ -16,7 +16,7 @@ M68K_CC     ?= m68k-amigaos-gcc
 M68K_CFLAGS ?= -std=c99 -O2 -Wall -mcpu=68020 -noixemul -Iinclude/p96sdk -Isrc/rfb
 
 RFB_SRCS  := src/rfb/rfb_pixfmt.c src/rfb/rfb_encode.c src/rfb/rfb_session.c \
-             src/rfb/dirty_queue.c
+             src/rfb/dirty_queue.c src/rfb/tile_hash.c
 CARD_SRCS := src/card/libstart.S src/card/amirfb_card.c src/amiga/rfb_server.c \
              src/card/libc_compat.c
 
@@ -39,10 +39,12 @@ test: | $(BUILD)
 	$(CC) $(CFLAGS) $(RFB_SRCS) tests/host/test_rfb.c -o $(BUILD)/test_rfb
 	$(CC) $(CFLAGS) $(RFB_SRCS) tests/host/test_session.c -o $(BUILD)/test_session
 	$(CC) $(CFLAGS) $(RFB_SRCS) tests/host/test_dirty_queue.c -o $(BUILD)/test_dirty_queue
+	$(CC) $(CFLAGS) $(RFB_SRCS) tests/host/test_tile_hash.c -o $(BUILD)/test_tile_hash
 	$(CC) $(CFLAGS) $(RFB_SRCS) tests/host/loopback_server.c -o $(BUILD)/loopback_server
 	$(BUILD)/test_rfb
 	$(BUILD)/test_session
 	$(BUILD)/test_dirty_queue
+	$(BUILD)/test_tile_hash
 	python3 tests/host/loopback_test.py $(BUILD)/loopback_server
 
 # --- Local-only amiberry integration test (P1.4, issue #4) ---
@@ -63,10 +65,11 @@ card: | $(BUILD)
 	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/rfb_encode.c -o $(BUILD)/rfb_encode.o
 	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/rfb_session.c -o $(BUILD)/rfb_session.o
 	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/dirty_queue.c -o $(BUILD)/dirty_queue.o
+	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/tile_hash.c -o $(BUILD)/tile_hash.o
 	$(M68K_CC) $(LIBLDFLAGS) -Iinclude/p96sdk -o $(BUILD)/amirfb.card \
 		$(BUILD)/libstart.o $(BUILD)/amirfb_card.o $(BUILD)/rfb_server.o \
 		$(BUILD)/rfb_pixfmt.o $(BUILD)/rfb_encode.o $(BUILD)/rfb_session.o \
-		$(BUILD)/dirty_queue.o $(BUILD)/libc_compat.o -ldebug
+		$(BUILD)/dirty_queue.o $(BUILD)/tile_hash.o $(BUILD)/libc_compat.o -ldebug
 
 # --- Same, via the pinned Docker toolchain (no local install needed) ---
 card-docker:

@@ -38,6 +38,7 @@
 #include "../rfb/rfb_encode.h"
 #include "../rfb/rfb_session.h"
 #include "../rfb/dirty_queue.h"
+#include "../rfb/tile_hash.h"
 
 extern struct ExecBase *SysBase;
 /* DOSBase: declared extern by <proto/dos.h> itself, opened once in
@@ -101,6 +102,33 @@ void AmirfbServerPushDirty(const dirty_rec *rec)
     dirty_queue_push(&g_dirty_queue, rec);
     if (g_server_task && g_dirty_signal_num >= 0)
         Signal(g_server_task, 1UL << g_dirty_signal_num);
+}
+
+/* ---- tile-hash scanning (P3, issue #10) ----------------------------------
+ *
+ * Catches direct CPU writes under LockBitMap, which no render-vector hook
+ * can see at all -- confirmed live: opening a Workbench menu renders its
+ * dropdown correctly into the shadow buffer but produces zero records
+ * through any hook, including a temporarily-instrumented
+ * BlitRectNoMaskComplete (the one deliberately-unhooked vector), proving
+ * this is genuinely unobservable rather than a missing hook. See
+ * src/rfb/tile_hash.h.
+ *
+ * Runs from the server's own task (not a card hook), paced by
+ * serve_connection's WaitSelect() timeout rather than a separate
+ * timer.device -- see AMIRFB_TILE_HASH_INTERVAL below. Pushes discovered
+ * changes directly into g_dirty_queue (no Signal() needed: we're already
+ * about to check amirfb_try_send_update() in the same loop iteration). */
+static uint32_t g_tile_hashes[25 * 19]; /* tiles_across(800) * tiles_down(600) */
+
+static void amirfb_tile_changed(void *ctx, uint16_t x, uint16_t y, uint16_t w, uint16_t h)
+{
+    dirty_rec rec;
+    (void)ctx;
+    memset(&rec, 0, sizeof(rec));
+    rec.op = DIRTY_OP_GENERIC;
+    rec.x = x; rec.y = y; rec.w = w; rec.h = h;
+    dirty_queue_push(&g_dirty_queue, &rec);
 }
 
 struct conn {
@@ -766,27 +794,42 @@ static void serve_connection(int fd)
     /* Fresh connection: discard any dirty state accumulated before this
      * client connected (or left over from a previous one, since the
      * queue is global) -- first_update_pending forces a full baseline
-     * frame regardless of what's drained here. */
+     * frame regardless of what's drained here. Also re-primes the
+     * tile-hash baseline to the screen's current content: that baseline
+     * frame already covers everything up to this instant, so only
+     * genuinely new changes from here on need a tile-hash-driven resend. */
     {
         dirty_rec discard[DIRTY_QUEUE_CAPACITY];
         dirty_queue_take_full_screen(&g_dirty_queue);
         while (dirty_queue_pop(&g_dirty_queue, discard, DIRTY_QUEUE_CAPACITY) > 0)
             ;
+        tile_hash_scan(g_framebuffer, (size_t)AMIRFB_FIXED_WIDTH * AMIRFB_BYTESPERPIXEL,
+                      AMIRFB_FIXED_WIDTH, AMIRFB_FIXED_HEIGHT, g_tile_hashes, NULL, NULL);
     }
 
     for (;;) {
         fd_set readfds;
         ULONG sigmask = g_dirty_signal_num >= 0 ? (1UL << g_dirty_signal_num) : 0;
         LONG nready;
+        struct timeval tv;
 
         FD_ZERO(&readfds);
         FD_SET(fd, &readfds);
 
-        /* Blocks (timeout=NULL) until either the socket has data or our
-         * dirty signal fires -- the standard bsdsocket idiom for mixing
+        /* AMIRFB_TILE_HASH_INTERVAL also paces the tile-hash scan below --
+         * see its own comment. Reset every iteration: WaitSelect may
+         * update the timeval with remaining time on early return, same
+         * as POSIX select(). */
+        tv.tv_secs = 0;
+        tv.tv_micro = 500000; /* 500ms: a fixed default for this first pass --
+            real emulated/real-hardware tuning profiles are issue #16. */
+
+        /* Blocks until the socket has data, our dirty signal fires, or the
+         * timeout elapses -- the standard bsdsocket idiom for mixing
          * socket I/O with arbitrary Exec signals in one wait, so we react
-         * to accelerated-op updates promptly without polling. */
-        nready = WaitSelect(fd + 1, &readfds, NULL, NULL, NULL, &sigmask);
+         * to accelerated-op updates promptly without polling, while the
+         * timeout paces the tile-hash scan (see below) on its own schedule. */
+        nready = WaitSelect(fd + 1, &readfds, NULL, NULL, &tv, &sigmask);
         if (nready < 0)
             break;
 
@@ -797,6 +840,20 @@ static void serve_connection(int fd)
             if (rfb_session_input(&sess, buf, (size_t)n) < 0)
                 break;
         }
+
+        /* Neither the socket nor our dirty signal woke us -- the timeout
+         * did. Tile-hash scan for direct CPU writes under LockBitMap,
+         * which no render-vector hook can observe at all (confirmed live:
+         * opening a Workbench menu renders correctly into the shadow
+         * buffer but produces zero hook records for it -- issue #10).
+         * Pushes discovered changes straight into g_dirty_queue; no
+         * Signal() needed since amirfb_try_send_update() runs right below
+         * in this same iteration. */
+        if (!FD_ISSET(fd, &readfds) &&
+            !(g_dirty_signal_num >= 0 && (sigmask & (1UL << g_dirty_signal_num))))
+            tile_hash_scan(g_framebuffer, (size_t)AMIRFB_FIXED_WIDTH * AMIRFB_BYTESPERPIXEL,
+                          AMIRFB_FIXED_WIDTH, AMIRFB_FIXED_HEIGHT, g_tile_hashes,
+                          amirfb_tile_changed, NULL);
 
         /* Checked on every wake-up regardless of which event fired: a
          * client request and new dirty data can each make the other
