@@ -20,7 +20,16 @@ Transferable facts:
 
 - **A virtual .card against period P96 is ~6KB.** The card-init surface the
   free rtg.library actually requires must therefore be small — strong
-  de-risking signal for our P1.2.
+  de-risking signal for our P1.2. (Corroborated in the dev VM: the stock
+  Altais.card is 4,128 bytes.)
+- **Avnc's monitor files ARE the stock P96 monitor binary.** The dev VM's
+  free-2.1b install puts a 2,720-byte monitor dated 27-May-99 in
+  DEVS:Monitors — byte-for-byte the same size and date as Avnc's
+  P96fb8/P96fb16/P96fb32. Avnc shipped no monitor code at all: renamed
+  stock binaries whose icons carry the tooltypes, with p96fb.card reading
+  them. This is *direct prior proof* of our decided architecture (stock
+  monitor binary + card-side custom tooltype parsing), including that the
+  card can key per-board config off its monitor icon.
 - One monitor file per depth (P96fb8/16/32) rather than one board offering
   all formats. Not forced by a tooltype limitation: FBWIDTH/FBHEIGHT are
   custom (non-P96) tooltypes on the monitor icon and demonstrably work —
