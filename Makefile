@@ -48,12 +48,14 @@ test: | $(BUILD)
 	$(CC) $(CFLAGS) $(RFB_SRCS) tests/host/test_dirty_queue.c -o $(BUILD)/test_dirty_queue
 	$(CC) $(CFLAGS) $(RFB_SRCS) tests/host/test_tile_hash.c -o $(BUILD)/test_tile_hash
 	$(CC) $(CFLAGS) $(RFB_SRCS) tests/host/test_des.c -o $(BUILD)/test_des
+	$(CC) $(CFLAGS) $(RFB_SRCS) tests/host/test_hextile.c -o $(BUILD)/test_hextile
 	$(CC) $(CFLAGS) $(RFB_SRCS) tests/host/loopback_server.c -o $(BUILD)/loopback_server
 	$(BUILD)/test_rfb
 	$(BUILD)/test_session
 	$(BUILD)/test_dirty_queue
 	$(BUILD)/test_tile_hash
 	$(BUILD)/test_des
+	$(BUILD)/test_hextile
 	python3 tests/host/loopback_test.py $(BUILD)/loopback_server
 
 # --- Local-only amiberry integration test (P1.4, issue #4) ---

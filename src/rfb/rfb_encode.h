@@ -67,4 +67,51 @@ size_t rfb_encode_cursor(uint8_t *out, uint16_t hotspot_x, uint16_t hotspot_y,
                          uint16_t w, uint16_t h, const uint8_t *mask,
                          uint32_t fg, const rfb_pixfmt *dst);
 
+/* Hextile (RFC 6143 §7.7.4): the workhorse tiled encoding for arbitrary
+ * dirty regions (issue #9) -- unlike the other encoders here, this reads
+ * directly from the native shadow framebuffer and converts internally
+ * (rfb_pixfmt_convert_pixel/rfb_pixfmt_pack_pixel) per distinct colour
+ * it finds, the same shape as amirfb_send_shadow_rect's Raw path, since
+ * this is meant as a smarter alternative for that same GENERIC/PALETTE
+ * re-encode case -- not a single externally-known colour like FillRect's
+ * RRE synthesis.
+ *
+ * Tiles the rect into 16x16 blocks (RFB_HEXTILE_TILE_SIZE), row-major,
+ * no per-tile position (implicit from raster order). Each tile is
+ * whichever of these is valid and cheapest to determine:
+ *   - solid: BackgroundSpecified only, no subrects.
+ *   - <=2 colours: BackgroundSpecified + ForegroundSpecified + AnySubrects,
+ *     one subrect per same-colour horizontal run (uncoloured -- all runs
+ *     are the one foreground colour).
+ *   - >2 colours: BackgroundSpecified + AnySubrects + SubrectsColoured,
+ *     one subrect per run, each carrying its own colour.
+ * Never Raw: a 16x16 tile is at most 256 pixels, and the tile's own
+ * top-left pixel always counts as background by definition, so at most
+ * 255 pixels can be non-background -- exactly the subrect-count field's
+ * one-byte range. There is no tile shape that could ever need it.
+ *
+ * Deliberately NOT stateful across tiles (always resends background/
+ * foreground even unchanged from the previous tile, per spec's own
+ * "MAY assume unchanged" wording being optional, not mandatory) --
+ * simpler and still fully spec-compliant, just less compact than the
+ * theoretical best case; a possible future optimisation, not a
+ * correctness requirement.
+ *
+ * Background is the tile's top-left pixel (O(1)), not a computed
+ * statistical mode -- correctness never depends on optimal background
+ * choice, and each tile does at most two O(tile_w*tile_h) passes (never
+ * the O(n^2) an actual mode computation would cost), keeping this cheap
+ * enough for real 68030-class hardware (this issue's own stated
+ * concern: measure cost, fall back to Raw+RRE+CopyRect if too heavy).
+ *
+ * Per-tile worst case is the >2-colour/255-runs path:
+ * 1 + bytespp(dst) + 255*(bytespp(dst)+2) bytes. Caller sizes `out` for
+ * header + tiles_across*tiles_down times that. Returns total bytes
+ * written. */
+#define RFB_HEXTILE_TILE_SIZE 16
+
+size_t rfb_encode_hextile(uint8_t *out, const uint8_t *fb, size_t stride,
+                          uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                          const rfb_pixfmt *dst);
+
 #endif /* AMIRFB_RFB_ENCODE_H */
