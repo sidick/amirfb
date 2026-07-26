@@ -17,6 +17,20 @@ don't relitigate) and `docs/implementation-plan.md` (phases, reused assets).
 - Headers in `include/p96sdk/` are the **official P96 card SDK** (CC-BY 4.0,
   see NOTICE) — verbatim, never edit them. Include with `-Iinclude/p96sdk`
   (they use `<boardinfo.h>`, `<settings.h>`, `<libraries/Picasso96.h>`).
+- `~/src/p96-experiment/P96CardDevelop.lha` is the **official iComp
+  card-developer SDK archive** (CC-BY 4.0, same license as `include/p96sdk/`
+  — our vendored `boardinfo.h` is byte-identical to the copy inside it).
+  Beyond the headers, it contains a **real, complete, shipped reference
+  driver** (`HardWare/PiccoloSD64.card.asm` + `HardWare/CirrusGD5434.chip.asm`)
+  — more authoritative than any reverse-engineered third-party source
+  (ZZ9000/VA2000/Emu68) for settling driver-contract questions. Confirmed
+  live (issue #28): searching that real driver's entire source for
+  `ResolutionsList`/`AttachSettings`/`Picasso96Settings` turns up zero hits
+  — a card driver's only board-identity job is setting its `BoardType`;
+  resolution/mode management is exclusively `Devs:Picasso96Settings` +
+  `AttachSettings`/`P96Mode`'s territory, never the driver's. Reach for
+  this archive (extract with `lha xq`) before trusting a reverse-engineered
+  third-party driver's behaviour as gospel.
 - **Never compile m68k code with -malign-int** — BoardInfo needs default
   2-byte alignment. Target is `-mcpu=68020 -noixemul` (P96 floor: 68020,
   OS 3.0).

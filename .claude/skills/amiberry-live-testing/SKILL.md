@@ -89,30 +89,57 @@ emulator window. (The screenshot is still useful for spotting boot
 failures: if you can see Workbench or a requester on the *host* screen,
 the guest is NOT on our board.)
 
-Minimum end-to-end check, as a small Python client against
-`127.0.0.1:5900`:
+`tools/rfb_client.py` is a reusable RFB client for exactly this: no real
+VNC viewer needed, and it doubles as a pointer-injection driver for
+GUI-automation tests (clicks, drags, the Intuition menu-hold gesture).
+It requests a 32bpp truecolour pixel format (not the server's native
+16bpp R5G6B5) and converts server-side, so it works regardless of what
+mode is active. **Only one RFB client can be connected at a time** --
+check `lsof -nP -iTCP:5900` before connecting if a real viewer (e.g.
+TigerVNC) might already be attached; a hung connection attempt usually
+means that, not a driver problem.
 
-1. Read `RFB 003.008`, send `RFB 003.008\n`.
-2. Security: expect type 1 (None) unless a `PASSWORD=` ToolType is
-   active on the monitor icon; select it, expect SecurityResult 0.
-3. ClientInit (shared=1), parse ServerInit: width/height must match the
-   active mode (800×600 default), pixfmt bpp=16 depth=16 big-endian
-   truecolour (R5G6B5), name `AmiRFB`.
-4. Send a non-incremental FramebufferUpdateRequest for the full screen;
-   expect one Raw rect of exactly `w*h*2` bytes (plus a Cursor
-   pseudo-rect, encoding −239, if the client advertised it), with
-   substantially non-zero content.
+```
+python3 tools/rfb_client.py screenshot out.ppm       # full-frame grab
+python3 tools/rfb_client.py click <x> <y>
+python3 tools/rfb_client.py drag <x1> <y1> <x2> <y2>
+python3 tools/rfb_client.py menu <barX> <barY> <itemX> <itemY>   # right-button hold gesture
+```
 
-For a visual check, decode the Raw frame (big-endian R5G6B5 →
-RGB888) to a PPM, `sips -s format png` it, and look at it: correct
-geometry and sharp text proves the stride/mode-detection path; smeared
-diagonal garbage means a stride mismatch.
+Convert the PPM for viewing: `sips -s format png out.ppm --out out.png`
+(macOS) or ImageMagick's `convert`. Correct geometry and sharp text in
+the screenshot proves the stride/mode-detection path; smeared diagonal
+garbage means a stride mismatch.
+
+For a bare protocol-level check without the tool (e.g. debugging the
+tool itself), the handshake is: read `RFB 003.008`, send
+`RFB 003.008\n`; security type 1 (None) unless a `PASSWORD=` ToolType
+is active on the monitor icon; ClientInit (shared=1); ServerInit gives
+width/height (must match the active mode, 800×600 default) and name
+`AmiRFB`. A non-incremental FramebufferUpdateRequest for the full
+screen should return one Raw rect with substantially non-zero content
+(plus a Cursor pseudo-rect, encoding −239, if advertised).
 
 ## 4. Clean up
 
 - Stop the background serial capture task.
 - Restore the backed-up card only if the new one is broken; otherwise
   the installed card should stay in sync with what was just verified.
+
+## Known display-lag artifact during held-button drags
+
+Holding a pointer button down through a sustained drag (e.g. the `menu`
+gesture above, or a window resize/scroll drag) can make the destination
+region render solid black in an RFB screenshot taken while the button
+is still held -- even after waiting several seconds. It clears up once
+the button is released and something else triggers a redraw (e.g. a
+click). Confirmed live (2026-07-26): a real VNC viewer (TigerVNC)
+showed this same lag independently of `tools/rfb_client.py`, so it's
+not a bug in the tool's screenshot decoding -- Simon confirmed it's a
+known, pre-existing issue, not yet root-caused. Don't mistake a black
+region during a held-button gesture for "no items in this menu" or a
+crash; release and re-grab (or just wait longer) before concluding
+anything about on-screen content.
 
 ## Related facts (CLAUDE.md "Load-bearing facts" has the full list)
 
