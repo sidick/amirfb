@@ -452,6 +452,22 @@ static void AmirfbSetClock(struct BoardInfo *bi __asm("a0"))
     (void)bi;
 }
 
+/* WARNING -- register-preservation contract (iComp P96 driver-development
+ * docs, issue #39): SetMemoryMode/SetWriteMask/SetClearMask/SetReadPlane
+ * are called inline in hot render paths and MUST preserve every CPU
+ * register, not just the usual scratch set (d0/d1/a0/a1) an ordinary
+ * vector call gets away with clobbering. These four are safe today only
+ * because they are empty C functions that -O2 compiles down to a bare
+ * `rts` touching no registers at all (confirmed for this exact toolchain/
+ * flags via `m68k-amigaos-objdump -d build/amirfb_card.o`, 2026-07-26) --
+ * that is incidental to the source being trivial, not something the
+ * compiler is asked to guarantee. If any of these four ever needs a real
+ * body (e.g. SetMemoryMode for a future banked/CLUT experiment), plain C
+ * compilation is NOT enough to keep the contract: wrap it in hand-written
+ * asm (movem.l save/restore of everything the C body touches) or
+ * re-verify the generated code has zero register clobber before trusting
+ * it inline. */
+
 /* Single memory access mode: chunky VRAM, no bank switching. */
 static void AmirfbSetMemoryMode(struct BoardInfo *bi __asm("a0"),
                                 RGBFTYPE format __asm("d7"))
