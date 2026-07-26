@@ -114,6 +114,25 @@ char g_amirfb_password[AMIRFB_PASSWORD_MAXLEN + 1];
 UWORD g_amirfb_active_width  = AMIRFB_DEFAULT_WIDTH;
 UWORD g_amirfb_active_height = AMIRFB_DEFAULT_HEIGHT;
 
+/* rtg.library's lib_Version, captured in InitCard (0 until then / if not
+ * found). Some BoardInfo vector *parameters* only exist from specific P96
+ * releases (iComp wiki version table, issue #20) -- on older cores the
+ * register they'd arrive in is just uninitialised caller state, so those
+ * parameters must be version-gated, not sanity-checked. The free
+ * baseline reports 40.x (40.3945 verified live); the iComp line is 41+
+ * (P96 2.4.0 == V41 per the wiki's EnableSoftSprite entry). */
+static UWORD g_amirfb_rtg_version;
+
+/* CalculateBytesPerRow's ModeInfo/height parameters were added in P96
+ * 3.3.1. We can't yet map "3.3.1" to an exact lib_Version/lib_Revision
+ * (needs verifying on a real iComp install -- issue #20), so gate at the
+ * iComp line's floor: v40 and below definitely lack the parameter and
+ * must never read a1. The unverified early-3.x window (pre-3.3.1, still
+ * v41+) is covered by the in-gate range check below -- and misgating
+ * towards "no" costs nothing, since amirfb_capture_active_geometry works
+ * on every version. */
+#define AMIRFB_RTG_VERSION_CBPR_HAS_MODEINFO 41
+
 /* ---- identity ---------------------------------------------------------- */
 
 static const char LibName[]     = "amirfb.card";
@@ -341,34 +360,30 @@ static void AmirfbSetPanning(struct BoardInfo *bi __asm("a0"),
  * our one format. Real logic, not a stub -- get this wrong and rendering
  * geometry breaks (docs/reference-rtg-gotchas.md #4).
  *
- * Also opportunistically captures active geometry from mi, same as
- * SetGC above and for the same reason (harmless when it fires, no worse
- * than not capturing when it doesn't) -- but mi here is NOT always a
- * live ModeInfo describing OUR board's real, active screen. Live testing
- * (2026-07-26) caught g_amirfb_active_width/height poisoned to nonsense
- * (tens of thousands of pixels) from a call here before any RFB
- * connection had even happened, and separately caught this vector never
- * once receiving a legitimate ModeInfo for an ENTIRE boot despite the
- * board's real framebuffer visibly having switched size (confirmed by
- * the resulting stride-mismatch corruption over RFB) -- neither this nor
- * SetGC is a reliable "this mode is now active" signal on this
- * rtg.library build. The real, reliable one is
+ * The height (d1) and ModeInfo (a1) parameters DO NOT EXIST before P96
+ * 3.3.1 (iComp wiki version table): on the free 40.x baseline those
+ * registers are just uninitialised caller state. That is the root cause
+ * of what live testing (2026-07-26) observed before this was understood:
+ * g_amirfb_active_width/height poisoned to nonsense (tens of thousands
+ * of pixels) from a call here -- not a flaky ModeInfo, a parameter that
+ * was never being passed at all. So the opportunistic geometry capture
+ * from mi is version-gated (AMIRFB_RTG_VERSION_CBPR_HAS_MODEINFO above),
+ * with the range check kept inside the gate as defence-in-depth for the
+ * unverified pre-3.3.1 iComp window. Either way this is only a bonus
+ * signal: the reliable "this mode is now active" source is
  * amirfb_capture_active_geometry (below, called from the render
  * vectors), which derives width from RenderInfo->BytesPerRow -- a value
- * every render op against our real framebuffer actually carries, rather
- * than depending on any specific vector being called with a meaningful
- * ModeInfo. Bounds-checked the same way this vector's mi is: only trust
- * Width/Height within what we ourselves ever register
- * (AMIRFB_MAX_WIDTH/HEIGHT, amirfb_card.h); out of range, leave
- * g_amirfb_active_width/height exactly as they were. */
+ * every render op against our real framebuffer actually carries, on
+ * every P96 version. */
 static UWORD AmirfbCalculateBytesPerRow(struct BoardInfo *bi __asm("a0"),
                                         UWORD width __asm("d0"),
-                                        UWORD unused __asm("d1"),
+                                        UWORD height_331 __asm("d1"),
                                         struct ModeInfo *mi __asm("a1"),
                                         RGBFTYPE format __asm("d7"))
 {
-    (void)bi; (void)unused; (void)format;
-    if (mi && mi->Width > 0 && mi->Width <= AMIRFB_MAX_WIDTH &&
+    (void)bi; (void)height_331; (void)format;
+    if (g_amirfb_rtg_version >= AMIRFB_RTG_VERSION_CBPR_HAS_MODEINFO &&
+        mi && mi->Width > 0 && mi->Width <= AMIRFB_MAX_WIDTH &&
         mi->Height > 0 && mi->Height <= AMIRFB_MAX_HEIGHT) {
         g_amirfb_active_width  = mi->Width;
         g_amirfb_active_height = mi->Height;
@@ -826,6 +841,22 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
     (void)base;
 
     KPrintF((CONST_STRPTR)"amirfb: InitCard entry\n");
+
+    /* rtg.library is our caller, so it's guaranteed to be on the Exec
+     * library list right now -- FindName under Forbid rather than
+     * OpenLibrary (nothing to hold open: we only want lib_Version, and
+     * the core can't be expunged out from under a driver it's mid-way
+     * through initialising). */
+    Forbid();
+    {
+        struct Library *rtg =
+            (struct Library *)FindName(&SysBase->LibList, (STRPTR)"rtg.library");
+        if (rtg)
+            g_amirfb_rtg_version = rtg->lib_Version;
+    }
+    Permit();
+    KPrintF((CONST_STRPTR)"amirfb: InitCard: rtg.library version %ld\n",
+            (LONG)g_amirfb_rtg_version);
 
     bi->BoardName             = (char *)LibName;
     /* Unregistered with iComp; BT_Prototype7 is the SDK's designated
