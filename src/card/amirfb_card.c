@@ -245,13 +245,42 @@ static BOOL AmirfbRegisterOneResolution(struct BoardInfo *bi, const struct amirf
     return TRUE;
 }
 
+/* Enforces the invariant amirfb_capture_active_geometry() depends on
+ * (issue #38): every registered mode must have a distinct width, since
+ * that function identifies the active mode by looking up render-op
+ * stride/width alone (no reliable height signal exists on this
+ * rtg.library build -- SetGC and CalculateBytesPerRow's ModeInfo both
+ * proved unreliable, see the comments at those vectors and issue #20).
+ * A silent width collision would make that lookup pick the wrong
+ * height and reintroduce exactly the stride-mismatch corruption it was
+ * built to fix. Refusing (KPrintF + skip) the second colliding mode
+ * rather than crashing/asserting keeps InitCard's existing
+ * degrade-not-fail policy: losing one mode is recoverable, corrupting
+ * every connected client's frame is not. */
 static BOOL AmirfbRegisterResolution(struct BoardInfo *bi)
 {
-    size_t i;
+    size_t i, j;
     BOOL any_ok = FALSE;
 
-    for (i = 0; i < AMIRFB_NUM_MODES; i++)
+    for (i = 0; i < AMIRFB_NUM_MODES; i++) {
+        BOOL width_collision = FALSE;
+
+        for (j = 0; j < i; j++) {
+            if (g_modes[j].width == g_modes[i].width) {
+                width_collision = TRUE;
+                break;
+            }
+        }
+        if (width_collision) {
+            KPrintF((CONST_STRPTR)"amirfb: AmirfbRegisterResolution: skipping %s -- "
+                    "width %ld duplicates an earlier mode (active-mode "
+                    "detection keys on width alone, see issue #38)\n",
+                    (ULONG)g_modes[i].name, (LONG)g_modes[i].width);
+            continue;
+        }
+
         any_ok |= AmirfbRegisterOneResolution(bi, &g_modes[i]);
+    }
     return any_ok;
 }
 
@@ -634,9 +663,10 @@ static APTR AmirfbAllocCardMemAbs(struct BoardInfo *bi __asm("a0"),
  * against our board's real framebuffer DOES reliably carry is
  * ri->BytesPerRow -- the actual, current stride P96 is using right now,
  * already trusted for reads elsewhere in this driver. Since every
- * registered mode has a distinct width (g_modes above), width alone
- * identifies which one is active -- no externally-supplied height
- * needed, just a lookup in our own table. Called from every render
+ * registered mode has a distinct width (enforced at registration time by
+ * AmirfbRegisterResolution, issue #38 -- not just a comment on g_modes),
+ * width alone identifies which one is active -- no externally-supplied
+ * height needed, just a lookup in our own table. Called from every render
  * vector below (FillRect/BlitRect directly; the rest via
  * amirfb_push_generic_dirty) so whichever one fires first after a
  * switch updates it, typically within the very next screen repaint. */
