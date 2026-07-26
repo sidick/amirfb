@@ -150,6 +150,11 @@ struct conn {
     int first_update_pending; /* next answer must be a full baseline frame */
     int cursor_sent;          /* the one-shot Cursor pseudo-rect has gone out */
     int cursor_supported;     /* client's SetEncodings included -239 */
+    uint16_t width, height;   /* geometry this connection last announced to
+                               * the client (issue #13) -- compared each
+                               * loop iteration against the live
+                               * g_amirfb_active_width/height globals to
+                               * detect a mid-connection mode switch. */
 };
 
 static int sock_write(void *ctx, const uint8_t *buf, size_t len)
@@ -327,6 +332,58 @@ static void amirfb_send_full_frame(struct conn *c)
     amirfb_send_shadow_rect(c, 0, 0, g_amirfb_active_width, g_amirfb_active_height);
     if (send_cursor)
         amirfb_send_cursor_rect(c);
+}
+
+/* Detects and handles an Amiga screen-mode switch happening mid-connection
+ * (issue #13): the card hooks update g_amirfb_active_width/height
+ * asynchronously (see amirfb_capture_active_geometry), so each loop
+ * iteration compares them against this connection's own last-known
+ * geometry. On a change:
+ *
+ *   1. Re-primes the dirty queue and tile-hash baseline at the new size,
+ *      exactly like a fresh connection's own setup in serve_connection --
+ *      anything queued against the OLD geometry is simply discarded, since
+ *      the full frame about to be sent below is already a superset of it.
+ *   2. Announces the new size via rfb_session_notify_resize(). Per
+ *      docs/proposal.md, no rectangle at the old geometry may follow this
+ *      announcement -- guaranteed by step 1 having already dropped
+ *      anything stale, and by this function being called before
+ *      amirfb_try_send_update() in the same loop iteration.
+ *   3. If the client can be told (rfb_session_notify_resize returns 0),
+ *      immediately follows with a full frame at the new geometry
+ *      (unsolicited -- not waiting for a pending FramebufferUpdateRequest,
+ *      matching every real-world server's handling of this
+ *      out-of-band, asynchronous event) and clears any pending-request
+ *      bookkeeping it just satisfied.
+ *
+ * Returns -1 if the client cannot be told (didn't advertise DesktopSize/
+ * ExtendedDesktopSize) or the announcement's write failed -- either way
+ * the caller must close the connection ("reconnect-after-mode-change",
+ * docs/proposal.md): a client that doesn't know the framebuffer just
+ * resized cannot be served correctly. Returns 0 otherwise (including
+ * "no change to handle"). */
+static int amirfb_handle_mode_switch(struct conn *c, rfb_session *sess)
+{
+    uint16_t new_w = g_amirfb_active_width;
+    uint16_t new_h = g_amirfb_active_height;
+
+    if (new_w == c->width && new_h == c->height)
+        return 0;
+
+    dirty_queue_init(&g_dirty_queue, new_w, new_h);
+    tile_hash_scan(g_framebuffer, (size_t)new_w * AMIRFB_BYTESPERPIXEL,
+                   new_w, new_h, g_tile_hashes, NULL, NULL);
+
+    if (rfb_session_notify_resize(sess, new_w, new_h) < 0)
+        return -1;
+
+    c->width  = new_w;
+    c->height = new_h;
+    amirfb_send_full_frame(c);
+    c->pending_request      = 0;
+    c->pending_incremental  = 0;
+    c->first_update_pending = 0;
+    return 0;
 }
 
 /* Encode one drained dirty_rec as its own rectangle within an
@@ -908,10 +965,11 @@ static void serve_connection(int fd)
     long n;
 
     memset(&cfg, 0, sizeof(cfg));
-    /* Whatever mode is active right now (issue #29) -- read once here;
-     * a mode switch mid-connection is #13's concern (DesktopSize), not
-     * this one, so this connection just keeps whatever was true when it
-     * started, same as every read of these globals below. */
+    /* Whatever mode is active right now (issue #29) -- read once here for
+     * the initial ServerInit; a mode switch mid-connection is handled by
+     * amirfb_handle_mode_switch() in the loop below (issue #13), which
+     * announces the change via rfb_session_notify_resize() rather than
+     * anything read here needing to track it live. */
     cfg.width  = g_amirfb_active_width;
     cfg.height = g_amirfb_active_height;
     rfb_pixfmt_r5g6b5(&cfg.pixfmt);
@@ -942,6 +1000,8 @@ static void serve_connection(int fd)
     c.first_update_pending = 1;
     c.cursor_sent          = 0;
     c.cursor_supported     = 0;
+    c.width  = g_amirfb_active_width;
+    c.height = g_amirfb_active_height;
     rfb_pixfmt_r5g6b5(&c.pixfmt);
     if (rfb_session_start(&sess, &cfg, &ops, &c) < 0) {
         KPrintF((CONST_STRPTR)"amirfb: serve_connection: rfb_session_start failed, fd=%ld\n",
@@ -999,6 +1059,17 @@ static void serve_connection(int fd)
             if (rfb_session_input(&sess, buf, (size_t)n) < 0)
                 break;
         }
+
+        /* Checked every wake-up, independent of what caused it: a mode
+         * switch is asynchronous to both client bytes and the dirty
+         * signal. Must run before the timeout-driven tile-hash scan below
+         * -- that scan always reads the live (possibly just-changed)
+         * g_amirfb_active_width/height, so re-priming the hash baseline
+         * here first is what stops it from comparing new-geometry tiles
+         * against an old-geometry baseline (which would misreport
+         * everywhere as changed). See amirfb_handle_mode_switch (issue #13). */
+        if (amirfb_handle_mode_switch(&c, &sess) < 0)
+            break;
 
         /* Neither the socket nor our dirty signal woke us -- the timeout
          * did. Tile-hash scan for direct CPU writes under LockBitMap,

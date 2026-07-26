@@ -241,6 +241,35 @@ static void test_cursor_encode(void)
     }
 }
 
+static void test_ext_desktop_size_encode(void)
+{
+    uint8_t out[RFB_EXT_DESKTOP_SIZE_LEN];
+    size_t n = rfb_encode_ext_desktop_size(out, RFB_EXT_DESKTOP_STATUS_OK, 800, 600);
+
+    CHECK(n == RFB_EXT_DESKTOP_SIZE_LEN);
+    CHECK(rfb_get_u16(out + 0) == 1);                    /* x = number-of-screens */
+    CHECK(rfb_get_u16(out + 2) == RFB_EXT_DESKTOP_STATUS_OK); /* y = status */
+    CHECK(rfb_get_u16(out + 4) == 800 && rfb_get_u16(out + 6) == 600);
+    CHECK((int32_t)rfb_get_u32(out + 8) == RFB_ENC_PSEUDO_EXT_DESKTOP_SIZE);
+
+    CHECK(out[RFB_RECT_HEADER_LEN] == 1);                /* number-of-screens */
+    CHECK(out[RFB_RECT_HEADER_LEN + 1] == 0 &&
+          out[RFB_RECT_HEADER_LEN + 2] == 0 &&
+          out[RFB_RECT_HEADER_LEN + 3] == 0);             /* padding */
+
+    {
+        const uint8_t *scr = out + RFB_RECT_HEADER_LEN + 4;
+        CHECK(rfb_get_u32(scr) == 0);                    /* screen id */
+        CHECK(rfb_get_u16(scr + 4) == 0 && rfb_get_u16(scr + 6) == 0); /* x, y */
+        CHECK(rfb_get_u16(scr + 8) == 800 && rfb_get_u16(scr + 10) == 600);
+        CHECK(rfb_get_u32(scr + 12) == 0);                /* flags */
+    }
+
+    n = rfb_encode_ext_desktop_size(out, RFB_EXT_DESKTOP_STATUS_PROHIBITED, 640, 480);
+    CHECK(rfb_get_u16(out + 2) == RFB_EXT_DESKTOP_STATUS_PROHIBITED);
+    CHECK(rfb_get_u16(out + 4) == 640 && rfb_get_u16(out + 6) == 480);
+}
+
 int main(void)
 {
     test_wire_helpers();
@@ -251,6 +280,7 @@ int main(void)
     test_copyrect_and_update_header();
     test_rre_solid_encode();
     test_cursor_encode();
+    test_ext_desktop_size_encode();
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

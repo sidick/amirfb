@@ -94,4 +94,25 @@ int rfb_session_input(rfb_session *s, const uint8_t *data, size_t len);
 /* True once the handshake is complete and client messages flow. */
 int rfb_session_established(const rfb_session *s);
 
+/* Notify the session that the framebuffer geometry has genuinely changed
+ * (e.g. an Amiga screen-mode switch, issue #13) -- distinct from
+ * SetDesktopSize (a CLIENT request, always declined internally, see
+ * rfb_session_input). Updates the session's own record of the current
+ * size and, if the client advertised ExtendedDesktopSize or DesktopSize
+ * in SetEncodings, sends the appropriate pseudo-rectangle (a one-rect
+ * FramebufferUpdate) announcing it and returns 0.
+ *
+ * Per docs/proposal.md: the caller MUST have already flushed/reprimed
+ * anything queued against the OLD geometry before calling this, and MUST
+ * follow a 0 return with a full-frame update at the new size before
+ * sending anything else -- no rectangle at the old geometry may ever
+ * follow the announcement.
+ *
+ * Returns -1 if the client advertised neither pseudo-encoding (there is
+ * no way to tell it the size changed) or if sending the announcement
+ * itself failed. Either way the caller's response is the same: stop
+ * serving this connection so a fresh reconnect gets the correct size via
+ * a new ServerInit ("reconnect-after-mode-change", docs/proposal.md). */
+int rfb_session_notify_resize(rfb_session *s, uint16_t width, uint16_t height);
+
 #endif /* AMIRFB_RFB_SESSION_H */

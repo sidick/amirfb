@@ -2,6 +2,7 @@
 
 #include "rfb_session.h"
 #include "rfb_proto.h"
+#include "rfb_encode.h"
 #include "rfb_des.h"
 
 enum {
@@ -12,6 +13,8 @@ enum {
     ST_MSG_HEADER,          /* collecting the fixed part of a message */
     ST_MSG_ENCODINGS,       /* draining SetEncodings entries */
     ST_MSG_SKIP,            /* discarding ClientCutText payload */
+    ST_MSG_SKIP_DESKTOP_SIZE, /* discarding SetDesktopSize's screen array,
+                               * then declining it (issue #13) */
     ST_DEAD
 };
 
@@ -228,7 +231,10 @@ static int handle_auth_response(rfb_session *s)
     return 0;
 }
 
-/* Fixed wire length of each client message, 0 if unknown type. */
+/* Fixed wire length of each client message, 0 if unknown type. For
+ * SET_DESKTOP_SIZE this is only the fixed part before its variable-length
+ * screen array (padding(1) + width(2) + height(2) + num-screens(1) +
+ * padding(1) = 8), same pattern as SET_ENCODINGS's entry count. */
 static size_t fixed_msg_len(uint8_t type)
 {
     switch (type) {
@@ -238,8 +244,35 @@ static size_t fixed_msg_len(uint8_t type)
     case RFB_MSG_KEY_EVENT:                  return 8;
     case RFB_MSG_POINTER_EVENT:              return 6;
     case RFB_MSG_CLIENT_CUT_TEXT:            return 8;
+    case RFB_MSG_SET_DESKTOP_SIZE:           return 8;
     default:                                 return 0;
     }
+}
+
+static int has_encoding(const rfb_session *s, int32_t enc)
+{
+    size_t i;
+    for (i = 0; i < s->num_encodings; i++)
+        if (s->encodings[i] == enc)
+            return 1;
+    return 0;
+}
+
+/* RFC 6143 has no client-resize mechanism at all; SetDesktopSize is a
+ * TigerVNC/RealVNC extension (issue #13). docs/proposal.md: the Amiga
+ * owns its modes, so every such request is declined -- reply with status
+ * PROHIBITED and the session's actual current geometry, unchanged. */
+static int decline_set_desktop_size(rfb_session *s)
+{
+    uint8_t hdr[4];
+    uint8_t rect[RFB_EXT_DESKTOP_SIZE_LEN];
+    size_t n;
+
+    if (sess_write(s, hdr, rfb_write_update_header(hdr, 1)) < 0)
+        return -1;
+    n = rfb_encode_ext_desktop_size(rect, RFB_EXT_DESKTOP_STATUS_PROHIBITED,
+                                    s->cfg.width, s->cfg.height);
+    return sess_write(s, rect, n);
 }
 
 static int dispatch_msg(rfb_session *s)
@@ -295,6 +328,21 @@ static int dispatch_msg(rfb_session *s)
             return 0;
         }
         break;
+    case RFB_MSG_SET_DESKTOP_SIZE:
+        /* Always declined (see decline_set_desktop_size) -- the request's
+         * own requested width/height/screen-layout is irrelevant, so it's
+         * discarded rather than parsed for content, same shape as
+         * ClientCutText's payload skip. */
+        s->skip_remaining = (uint32_t)m[6] * RFB_EXT_DESKTOP_SCREEN_LEN;
+        if (s->skip_remaining) {
+            s->state = ST_MSG_SKIP_DESKTOP_SIZE;
+            s->inlen = 0;
+            s->need = 0;
+            return 0;
+        }
+        if (decline_set_desktop_size(s) < 0)
+            return -1;
+        break;
     default:
         s->state = ST_DEAD;
         return -1;
@@ -314,8 +362,13 @@ int rfb_session_input(rfb_session *s, const uint8_t *data, size_t len)
         if (s->state == ST_DEAD)
             return -1;
 
-        /* Bulk discard path needs no buffering. */
-        if (s->state == ST_MSG_SKIP) {
+        /* Bulk discard path needs no buffering. ST_MSG_SKIP_DESKTOP_SIZE
+         * additionally declines the request once its payload is fully
+         * drained (state is reset to ST_MSG_HEADER first so sess_write's
+         * own ST_DEAD-on-failure path, if it fires, is the final word). */
+        if (s->state == ST_MSG_SKIP || s->state == ST_MSG_SKIP_DESKTOP_SIZE) {
+            int is_desktop_size = (s->state == ST_MSG_SKIP_DESKTOP_SIZE);
+
             take = len < s->skip_remaining ? len : s->skip_remaining;
             data += take;
             len -= take;
@@ -324,6 +377,8 @@ int rfb_session_input(rfb_session *s, const uint8_t *data, size_t len)
                 s->state = ST_MSG_HEADER;
                 s->inlen = 0;
                 s->need = 1;
+                if (is_desktop_size && decline_set_desktop_size(s) < 0)
+                    return -1;
             }
             continue;
         }
@@ -394,4 +449,30 @@ int rfb_session_input(rfb_session *s, const uint8_t *data, size_t len)
         }
     }
     return 0;
+}
+
+int rfb_session_notify_resize(rfb_session *s, uint16_t width, uint16_t height)
+{
+    uint8_t hdr[4];
+    uint8_t rect[RFB_EXT_DESKTOP_SIZE_LEN];
+    size_t n;
+
+    s->cfg.width  = width;
+    s->cfg.height = height;
+
+    if (has_encoding(s, RFB_ENC_PSEUDO_EXT_DESKTOP_SIZE)) {
+        if (sess_write(s, hdr, rfb_write_update_header(hdr, 1)) < 0)
+            return -1;
+        n = rfb_encode_ext_desktop_size(rect, RFB_EXT_DESKTOP_STATUS_OK,
+                                        width, height);
+        return sess_write(s, rect, n);
+    }
+    if (has_encoding(s, RFB_ENC_PSEUDO_DESKTOP_SIZE)) {
+        if (sess_write(s, hdr, rfb_write_update_header(hdr, 1)) < 0)
+            return -1;
+        n = rfb_write_rect_header(rect, 0, 0, width, height,
+                                  RFB_ENC_PSEUDO_DESKTOP_SIZE);
+        return sess_write(s, rect, n);
+    }
+    return -1;   /* client can't be told -- caller must disconnect */
 }

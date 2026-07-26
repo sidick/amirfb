@@ -114,4 +114,19 @@ size_t rfb_encode_hextile(uint8_t *out, const uint8_t *fb, size_t stride,
                           uint16_t x, uint16_t y, uint16_t w, uint16_t h,
                           const rfb_pixfmt *dst);
 
+/* ExtendedDesktopSize pseudo-encoding (issue #13; TigerVNC/RealVNC
+ * extension, not RFC 6143 itself -- see rfb_proto.h). Single-screen only
+ * (this driver never presents more than one Amiga screen): the rect
+ * header's x/y fields are repurposed as number-of-screens/status per the
+ * extension's own wire format, not a real position. Payload is a
+ * number-of-screens byte + 3 padding bytes, then one 16-byte screen
+ * entry (id=0, x=0, y=0, width, height, flags=0).
+ * Header(12) + 4 + 16 = 32 bytes; caller sizes `out` accordingly
+ * (RFB_EXT_DESKTOP_SIZE_LEN). Returns total bytes written (always 32). */
+#define RFB_EXT_DESKTOP_SCREEN_LEN 16
+#define RFB_EXT_DESKTOP_SIZE_LEN  (RFB_RECT_HEADER_LEN + 4 + RFB_EXT_DESKTOP_SCREEN_LEN)
+
+size_t rfb_encode_ext_desktop_size(uint8_t *out, uint16_t status,
+                                   uint16_t w, uint16_t h);
+
 #endif /* AMIRFB_RFB_ENCODE_H */

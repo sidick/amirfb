@@ -62,6 +62,29 @@ size_t rfb_encode_rre_solid(uint8_t *out, uint16_t x, uint16_t y,
     return n;
 }
 
+size_t rfb_encode_ext_desktop_size(uint8_t *out, uint16_t status,
+                                   uint16_t w, uint16_t h)
+{
+    /* x = number-of-screens, y = status -- the extension's own repurposing
+     * of the rect header's position fields, not a real x/y. */
+    size_t n = rfb_write_rect_header(out, 1, status, w, h,
+                                     RFB_ENC_PSEUDO_EXT_DESKTOP_SIZE);
+
+    out[n]     = 1;   /* number-of-screens */
+    out[n + 1] = 0;   /* padding */
+    out[n + 2] = 0;
+    out[n + 3] = 0;
+    n += 4;
+
+    rfb_put_u32(out + n, 0);       /* screen id */
+    rfb_put_u16(out + n + 4, 0);   /* x */
+    rfb_put_u16(out + n + 6, 0);   /* y */
+    rfb_put_u16(out + n + 8, w);
+    rfb_put_u16(out + n + 10, h);
+    rfb_put_u32(out + n + 12, 0);  /* flags */
+    return n + RFB_EXT_DESKTOP_SCREEN_LEN;
+}
+
 size_t rfb_encode_cursor(uint8_t *out, uint16_t hotspot_x, uint16_t hotspot_y,
                          uint16_t w, uint16_t h, const uint8_t *mask,
                          uint32_t fg, const rfb_pixfmt *dst)

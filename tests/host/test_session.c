@@ -7,6 +7,7 @@
 
 #include "../../src/rfb/rfb_proto.h"
 #include "../../src/rfb/rfb_session.h"
+#include "../../src/rfb/rfb_encode.h"
 #include "../../src/rfb/rfb_des.h"
 
 static int failures;
@@ -221,6 +222,167 @@ static void test_handshake_38(int dribble)
         CHECK(feed(&s, cut, sizeof(cut), dribble) == 0);
         CHECK(sink.pointers == 2 && sink.last_x == 7 && sink.last_y == 9);
     }
+}
+
+/* Advances a fresh session through 3.8/None/ClientInit(shared) to
+ * established, discarding handshake specifics already covered by
+ * test_handshake_38 -- shared setup for the DesktopSize/SetDesktopSize
+ * tests below (issue #13). */
+static void establish_38(rfb_session *s, rfb_session_cfg *cfg)
+{
+    uint8_t b;
+    CHECK(rfb_session_start(s, cfg, &OPS, NULL) == 0);
+    CHECK(rfb_session_input(s, (const uint8_t *)"RFB 003.008\n", 12) == 0);
+    b = RFB_SEC_NONE;
+    CHECK(rfb_session_input(s, &b, 1) == 0);
+    b = 1;
+    CHECK(rfb_session_input(s, &b, 1) == 0);
+    CHECK(rfb_session_established(s));
+}
+
+static void set_encodings(rfb_session *s, const int32_t *encs, size_t n)
+{
+    uint8_t msg[4 + RFB_SESSION_MAX_ENCODINGS * 4];
+    size_t i;
+    msg[0] = RFB_MSG_SET_ENCODINGS;
+    msg[1] = 0;
+    rfb_put_u16(msg + 2, (uint16_t)n);
+    for (i = 0; i < n; i++)
+        rfb_put_s32(msg + 4 + i * 4, encs[i]);
+    CHECK(rfb_session_input(s, msg, 4 + n * 4) == 0);
+}
+
+static void test_notify_resize_ext_desktop_size(void)
+{
+    rfb_session s;
+    rfb_session_cfg cfg;
+    int32_t encs[] = { RFB_ENC_RAW, RFB_ENC_PSEUDO_EXT_DESKTOP_SIZE };
+
+    reset_sink();
+    cfg_800x600(&cfg);
+    establish_38(&s, &cfg);
+    set_encodings(&s, encs, 2);
+
+    sink.outlen = 0;
+    CHECK(rfb_session_notify_resize(&s, 640, 480) == 0);
+    CHECK(sink.outlen == 4 + RFB_EXT_DESKTOP_SIZE_LEN);
+    CHECK(sink.out[0] == RFB_MSG_FRAMEBUFFER_UPDATE);
+    CHECK(rfb_get_u16(sink.out + 2) == 1);   /* nrects */
+    {
+        const uint8_t *rect = sink.out + 4;
+        CHECK((int32_t)rfb_get_u32(rect + 8) == RFB_ENC_PSEUDO_EXT_DESKTOP_SIZE);
+        CHECK(rfb_get_u16(rect + 2) == RFB_EXT_DESKTOP_STATUS_OK);
+        CHECK(rfb_get_u16(rect + 4) == 640 && rfb_get_u16(rect + 6) == 480);
+    }
+    CHECK(s.cfg.width == 640 && s.cfg.height == 480);
+}
+
+static void test_notify_resize_plain_desktop_size(void)
+{
+    rfb_session s;
+    rfb_session_cfg cfg;
+    int32_t encs[] = { RFB_ENC_RAW, RFB_ENC_PSEUDO_DESKTOP_SIZE };
+
+    reset_sink();
+    cfg_800x600(&cfg);
+    establish_38(&s, &cfg);
+    set_encodings(&s, encs, 2);
+
+    sink.outlen = 0;
+    CHECK(rfb_session_notify_resize(&s, 1024, 768) == 0);
+    CHECK(sink.outlen == 4 + RFB_RECT_HEADER_LEN);
+    CHECK(sink.out[0] == RFB_MSG_FRAMEBUFFER_UPDATE);
+    {
+        const uint8_t *rect = sink.out + 4;
+        CHECK(rfb_get_u16(rect + 0) == 0 && rfb_get_u16(rect + 2) == 0); /* x, y ignored */
+        CHECK(rfb_get_u16(rect + 4) == 1024 && rfb_get_u16(rect + 6) == 768);
+        CHECK((int32_t)rfb_get_u32(rect + 8) == RFB_ENC_PSEUDO_DESKTOP_SIZE);
+    }
+}
+
+static void test_notify_resize_unsupported_client(void)
+{
+    rfb_session s;
+    rfb_session_cfg cfg;
+    int32_t encs[] = { RFB_ENC_RAW, RFB_ENC_HEXTILE };  /* neither DesktopSize variant */
+
+    reset_sink();
+    cfg_800x600(&cfg);
+    establish_38(&s, &cfg);
+    set_encodings(&s, encs, 2);
+
+    sink.outlen = 0;
+    CHECK(rfb_session_notify_resize(&s, 1024, 768) == -1);
+    CHECK(sink.outlen == 0);    /* nothing sent -- caller must disconnect */
+}
+
+/* SetDesktopSize (client message 251, a TigerVNC/RealVNC extension) is
+ * always declined -- the request's own width/height/screen-layout content
+ * is irrelevant, so this deliberately asks for something other than our
+ * current geometry to prove the reply echoes OUR size, not theirs. */
+static void test_set_desktop_size_declined(int dribble)
+{
+    rfb_session s;
+    rfb_session_cfg cfg;
+    uint8_t msg[8 + RFB_EXT_DESKTOP_SCREEN_LEN];
+
+    reset_sink();
+    cfg_800x600(&cfg);
+    establish_38(&s, &cfg);
+
+    msg[0] = RFB_MSG_SET_DESKTOP_SIZE;
+    msg[1] = 0;
+    rfb_put_u16(msg + 2, 1024);
+    rfb_put_u16(msg + 4, 768);
+    msg[6] = 1;   /* number-of-screens */
+    msg[7] = 0;
+    rfb_put_u32(msg + 8, 0);
+    rfb_put_u16(msg + 12, 0); rfb_put_u16(msg + 14, 0);
+    rfb_put_u16(msg + 16, 1024); rfb_put_u16(msg + 18, 768);
+    rfb_put_u32(msg + 20, 0);
+
+    sink.outlen = 0;
+    CHECK(feed(&s, msg, sizeof(msg), dribble) == 0);
+    CHECK(rfb_session_established(&s));       /* declined, not disconnected */
+    CHECK(sink.outlen == 4 + RFB_EXT_DESKTOP_SIZE_LEN);
+    {
+        const uint8_t *rect = sink.out + 4;
+        CHECK(rfb_get_u16(rect + 2) == RFB_EXT_DESKTOP_STATUS_PROHIBITED);
+        /* Echoes OUR current geometry (800x600), not what the client asked for. */
+        CHECK(rfb_get_u16(rect + 4) == 800 && rfb_get_u16(rect + 6) == 600);
+    }
+
+    /* Session still parses correctly afterward -- not left mid-message. */
+    {
+        uint8_t ptr[6];
+        ptr[0] = RFB_MSG_POINTER_EVENT;
+        ptr[1] = 0;
+        rfb_put_u16(ptr + 2, 7); rfb_put_u16(ptr + 4, 9);
+        CHECK(feed(&s, ptr, sizeof(ptr), dribble) == 0);
+        CHECK(sink.pointers == 1 && sink.last_x == 7 && sink.last_y == 9);
+    }
+}
+
+static void test_set_desktop_size_zero_screens(void)
+{
+    rfb_session s;
+    rfb_session_cfg cfg;
+    uint8_t msg[8];
+
+    reset_sink();
+    cfg_800x600(&cfg);
+    establish_38(&s, &cfg);
+
+    msg[0] = RFB_MSG_SET_DESKTOP_SIZE;
+    msg[1] = 0;
+    rfb_put_u16(msg + 2, 640); rfb_put_u16(msg + 4, 480);
+    msg[6] = 0;   /* number-of-screens: nothing to skip, decline is immediate */
+    msg[7] = 0;
+
+    sink.outlen = 0;
+    CHECK(rfb_session_input(&s, msg, sizeof(msg)) == 0);
+    CHECK(rfb_session_established(&s));
+    CHECK(sink.outlen == 4 + RFB_EXT_DESKTOP_SIZE_LEN);
 }
 
 static void test_handshake_33(void)
@@ -473,6 +635,12 @@ int main(void)
     test_vnc_auth_wrong_password_38();
     test_vnc_auth_33();
     test_no_password_means_none_only();
+    test_notify_resize_ext_desktop_size();
+    test_notify_resize_plain_desktop_size();
+    test_notify_resize_unsupported_client();
+    test_set_desktop_size_declined(0);
+    test_set_desktop_size_declined(1);      /* dribble */
+    test_set_desktop_size_zero_screens();
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
