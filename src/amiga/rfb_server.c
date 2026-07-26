@@ -119,8 +119,18 @@ void AmirfbServerPushDirty(const dirty_rec *rec)
  * serve_connection's WaitSelect() timeout rather than a separate
  * timer.device -- see AMIRFB_TILE_HASH_INTERVAL below. Pushes discovered
  * changes directly into g_dirty_queue (no Signal() needed: we're already
- * about to check amirfb_try_send_update() in the same loop iteration). */
-static uint32_t g_tile_hashes[25 * 19]; /* tiles_across(800) * tiles_down(600) */
+ * about to check amirfb_try_send_update() in the same loop iteration).
+ *
+ * Sized for the largest registered mode (issue #29, AMIRFB_MAX_WIDTH/
+ * HEIGHT in amirfb_card.h), not whichever is currently active -- a
+ * static array needs a compile-time bound. tile_hash_scan is always
+ * called with the real active width/height, so a smaller active mode
+ * just uses a sub-region of this array; re-priming happens per
+ * connection regardless (see serve_connection). */
+#define AMIRFB_TILE_HASH_MAX_TILES \
+    (((AMIRFB_MAX_WIDTH + TILE_HASH_TILE_SIZE - 1) / TILE_HASH_TILE_SIZE) * \
+     ((AMIRFB_MAX_HEIGHT + TILE_HASH_TILE_SIZE - 1) / TILE_HASH_TILE_SIZE))
+static uint32_t g_tile_hashes[AMIRFB_TILE_HASH_MAX_TILES];
 
 static void amirfb_tile_changed(void *ctx, uint16_t x, uint16_t y, uint16_t w, uint16_t h)
 {
@@ -243,7 +253,12 @@ static void amirfb_send_shadow_rect(struct conn *c, uint16_t x, uint16_t y,
                                     uint16_t w, uint16_t h)
 {
     uint8_t hdr[RFB_RECT_HEADER_LEN];
-    size_t stride = (size_t)AMIRFB_FIXED_WIDTH * AMIRFB_BYTESPERPIXEL;
+    /* The real byte layout P96 is rendering the *active* mode into, not
+     * the static array's max-mode bound -- AmirfbCalculateBytesPerRow
+     * computes the same width*bytesperpixel for whatever mode is active,
+     * and g_framebuffer is bi->MemoryBase itself (see
+     * AmirfbServerSetFramebuffer), so this must match it exactly. */
+    size_t stride = (size_t)g_amirfb_active_width * AMIRFB_BYTESPERPIXEL;
     const uint8_t *src = g_framebuffer + (size_t)y * stride + (size_t)x * AMIRFB_BYTESPERPIXEL;
     uint16_t row = 0;
 
@@ -309,7 +324,7 @@ static void amirfb_send_full_frame(struct conn *c)
     uint8_t hdr[4];
 
     sock_write(c, hdr, rfb_write_update_header(hdr, (uint16_t)(send_cursor ? 2 : 1)));
-    amirfb_send_shadow_rect(c, 0, 0, AMIRFB_FIXED_WIDTH, AMIRFB_FIXED_HEIGHT);
+    amirfb_send_shadow_rect(c, 0, 0, g_amirfb_active_width, g_amirfb_active_height);
     if (send_cursor)
         amirfb_send_cursor_rect(c);
 }
@@ -893,8 +908,12 @@ static void serve_connection(int fd)
     long n;
 
     memset(&cfg, 0, sizeof(cfg));
-    cfg.width  = AMIRFB_FIXED_WIDTH;
-    cfg.height = AMIRFB_FIXED_HEIGHT;
+    /* Whatever mode is active right now (issue #29) -- read once here;
+     * a mode switch mid-connection is #13's concern (DesktopSize), not
+     * this one, so this connection just keeps whatever was true when it
+     * started, same as every read of these globals below. */
+    cfg.width  = g_amirfb_active_width;
+    cfg.height = g_amirfb_active_height;
     rfb_pixfmt_r5g6b5(&cfg.pixfmt);
     cfg.name     = "AmiRFB";
     cfg.name_len = 6;
@@ -933,18 +952,19 @@ static void serve_connection(int fd)
     /* Fresh connection: discard any dirty state accumulated before this
      * client connected (or left over from a previous one, since the
      * queue is global) -- first_update_pending forces a full baseline
-     * frame regardless of what's drained here. Also re-primes the
+     * frame regardless of what's drained here. Re-initialising (rather
+     * than draining) also re-applies the *current* g_amirfb_active_width/
+     * height to the queue's screen_w/h (issue #29): dirty_queue_init was
+     * previously only ever called once at server startup, which could
+     * race AmirfbSetGC's very first mode-activation capture -- doing it
+     * per-connection instead means every connection, even the first,
+     * always sees the real active mode's dimensions. Also re-primes the
      * tile-hash baseline to the screen's current content: that baseline
      * frame already covers everything up to this instant, so only
      * genuinely new changes from here on need a tile-hash-driven resend. */
-    {
-        dirty_rec discard[DIRTY_QUEUE_CAPACITY];
-        dirty_queue_take_full_screen(&g_dirty_queue);
-        while (dirty_queue_pop(&g_dirty_queue, discard, DIRTY_QUEUE_CAPACITY) > 0)
-            ;
-        tile_hash_scan(g_framebuffer, (size_t)AMIRFB_FIXED_WIDTH * AMIRFB_BYTESPERPIXEL,
-                      AMIRFB_FIXED_WIDTH, AMIRFB_FIXED_HEIGHT, g_tile_hashes, NULL, NULL);
-    }
+    dirty_queue_init(&g_dirty_queue, g_amirfb_active_width, g_amirfb_active_height);
+    tile_hash_scan(g_framebuffer, (size_t)g_amirfb_active_width * AMIRFB_BYTESPERPIXEL,
+                  g_amirfb_active_width, g_amirfb_active_height, g_tile_hashes, NULL, NULL);
 
     for (;;) {
         fd_set readfds;
@@ -990,8 +1010,8 @@ static void serve_connection(int fd)
          * in this same iteration. */
         if (!FD_ISSET(fd, &readfds) &&
             !(g_dirty_signal_num >= 0 && (sigmask & (1UL << g_dirty_signal_num))))
-            tile_hash_scan(g_framebuffer, (size_t)AMIRFB_FIXED_WIDTH * AMIRFB_BYTESPERPIXEL,
-                          AMIRFB_FIXED_WIDTH, AMIRFB_FIXED_HEIGHT, g_tile_hashes,
+            tile_hash_scan(g_framebuffer, (size_t)g_amirfb_active_width * AMIRFB_BYTESPERPIXEL,
+                          g_amirfb_active_width, g_amirfb_active_height, g_tile_hashes,
                           amirfb_tile_changed, NULL);
 
         /* Checked on every wake-up regardless of which event fired: a
@@ -1008,7 +1028,12 @@ void AmirfbServerTask(void)
     int one = 1;
     struct sockaddr_in addr;
 
-    dirty_queue_init(&g_dirty_queue, AMIRFB_FIXED_WIDTH, AMIRFB_FIXED_HEIGHT);
+    /* g_dirty_queue starts implicitly zeroed (static global, no explicit
+     * init needed for the brief pre-first-connection window) --
+     * serve_connection now calls dirty_queue_init() itself, once per
+     * connection, with whatever mode is actually active at that point
+     * (issue #29: this used to be a one-time call here, racing
+     * AmirfbSetGC's first capture). */
     g_server_task = FindTask(NULL);
     g_dirty_signal_num = AllocSignal(-1);
     if (g_dirty_signal_num < 0)

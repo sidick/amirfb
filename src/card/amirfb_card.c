@@ -15,14 +15,21 @@
  * are ordinary library calls, so THEY do receive a6 = our CardBase.
  *
  * Phase 1 scope (P1.2): FindCard reserves a fixed-size fast-RAM arena;
- * InitCard advertises exactly one mode (800x600 R5G6B5) and implements
- * every vector the ABI marks as "driver responsibility, no *Default" --
- * real logic where it affects correctness (CalculateBytesPerRow,
- * ResolvePixelClock/GetPixelClock), safe no-ops elsewhere, documented per
- * vector. No render vectors are touched: they stay pointed at the core's
- * *Default CPU renderers (docs/reference-boardinfo-abi.md SS5), so this
- * driver draws correctly with zero acceleration -- exactly the minimal-
- * driver contract the ABI describes.
+ * InitCard implements every vector the ABI marks as "driver
+ * responsibility, no *Default" -- real logic where it affects correctness
+ * (CalculateBytesPerRow, ResolvePixelClock/GetPixelClock), safe no-ops
+ * elsewhere, documented per vector. No render vectors are touched: they
+ * stay pointed at the core's *Default CPU renderers
+ * (docs/reference-boardinfo-abi.md SS5), so this driver draws correctly
+ * with zero acceleration -- exactly the minimal-driver contract the ABI
+ * describes.
+ *
+ * Multiple resolutions (issue #29, 2026-07-26): InitCard now registers
+ * three modes (g_modes below) at the one fixed R5G6B5 depth, not just
+ * 800x600 -- AmirfbSetGC captures whichever the core actually activates
+ * into g_amirfb_active_width/height (amirfb_card.h), which the RFB server
+ * task reads instead of a compile-time constant. Colour-depth changes
+ * (8-bit CLUT, issue #11) are a separate, later increment.
  *
  * VERIFIED live under free Picasso96 (rtg.library 40.3945, dev VM,
  * 2026-07-25): FindCard/InitCard both succeed; P96CheckBoards reports
@@ -102,6 +109,11 @@ struct DosLibrary *DOSBase;
 
 char g_amirfb_password[AMIRFB_PASSWORD_MAXLEN + 1];
 
+/* g_modes[0]'s dimensions -- sane default before AmirfbSetGC has ever
+ * captured a real activation (see amirfb_card.h). */
+UWORD g_amirfb_active_width  = AMIRFB_DEFAULT_WIDTH;
+UWORD g_amirfb_active_height = AMIRFB_DEFAULT_HEIGHT;
+
 /* ---- identity ---------------------------------------------------------- */
 
 static const char LibName[]     = "amirfb.card";
@@ -125,14 +137,47 @@ static const char LibIdString[] = AMIRFB_VERSTRING "\r\n";
  * where the core picked one itself) -- 0x6000_1000 is just an unclaimed
  * block distinct from native (0x0000), this VM's Altais board (0x0002),
  * and Amiberry's own uaegfx scheme (0x5000+).
- */
-#define AMIRFB_DISPLAY_ID 0x60001000UL
+ *
+ * Multiple resolutions (issue #29): each mode needs its own DisplayID
+ * base, spaced 0x100000 apart -- P96 derives the *final* per-format ID
+ * by OR'ing format bits on top of whatever base we supply (observed
+ * live: 0x60001000 -> 0x60001102 for this exact HICOLOR mode,
+ * docs/p1.4-workbench-on-board.md). An earlier attempt spaced bases only
+ * 0x1000 apart and hit a real, live, reproducible "Initialisation of a
+ * DisplayID failed" P96 requester (two of our own three modes colliding
+ * on the SAME final ID) -- confirmed via ~/src/amiberry's own uaegfx
+ * driver (src/osdep/picasso96.cpp): AssignModeID() spaces per-resolution
+ * IDs by 0x10000, and addmode() spaces per-display IDs by 0x100000,
+ * both far wider than 0x1000 -- our 0x1000 spacing sat squarely inside
+ * whatever bit range P96's own format-bit derivation touches. 0x100000
+ * matches uaegfx's own widest observed convention. 800x600 keeps its
+ * original 0x60001000 base unchanged -- tools/screenmode-amirfb-800x600-
+ * 16bit.prefs, the real tested auto-boot template already in this repo,
+ * has that exact derived ID (0x60001102) saved into it from an earlier
+ * session; reassigning the base would silently break that file. */
+struct amirfb_mode {
+    UWORD width, height;
+    ULONG display_id;
+    const char *name;
+    char p96id_suffix;
+};
 
-static BOOL AmirfbRegisterResolution(struct BoardInfo *bi)
+/* Adding/enlarging a mode? AMIRFB_MAX_WIDTH/HEIGHT (amirfb_card.h) must
+ * be updated to match the new largest entry -- they're compile-time
+ * constants for InitCard's capability ceiling and the RFB server's
+ * static g_tile_hashes array, so they can't just be computed from this
+ * table at runtime. */
+static const struct amirfb_mode g_modes[] = {
+    { 800,  600,  0x60001000UL, "amirfb:800x600",  '0' }, /* unchanged from P1/P2 */
+    { 640,  480,  0x60101000UL, "amirfb:640x480",  '1' },
+    { 1024, 768,  0x60201000UL, "amirfb:1024x768", '2' },
+};
+#define AMIRFB_NUM_MODES (sizeof(g_modes) / sizeof(g_modes[0]))
+
+static BOOL AmirfbRegisterOneResolution(struct BoardInfo *bi, const struct amirfb_mode *mode)
 {
     struct LibResolution *res;
     struct ModeInfo *mi;
-    static const char name[] = "amirfb:800x600";
     int i;
 
     res = (struct LibResolution *)AllocMem(sizeof(struct LibResolution),
@@ -142,42 +187,53 @@ static BOOL AmirfbRegisterResolution(struct BoardInfo *bi)
     if (!res || !mi) {
         if (res) FreeMem(res, sizeof(struct LibResolution));
         if (mi)  FreeMem(mi, sizeof(struct ModeInfo));
-        KPrintF((CONST_STRPTR)"amirfb: AmirfbRegisterResolution: AllocMem failed\n");
+        KPrintF((CONST_STRPTR)"amirfb: AmirfbRegisterOneResolution: AllocMem failed (%s)\n",
+                (ULONG)mode->name);
         return FALSE;
     }
 
     mi->Active       = 1;
-    mi->Width        = AMIRFB_FIXED_WIDTH;
-    mi->Height       = AMIRFB_FIXED_HEIGHT;
+    mi->Width        = mode->width;
+    mi->Height       = mode->height;
     mi->Depth        = 16;
     mi->Flags        = 0;
-    mi->HorTotal     = AMIRFB_FIXED_WIDTH + 8;
+    mi->HorTotal     = (UWORD)(mode->width + 8);
     mi->HorBlankSize = 8;
     mi->HorSyncStart = 2;
     mi->HorSyncSize  = 2;
-    mi->VerTotal     = AMIRFB_FIXED_HEIGHT + 8;
+    mi->VerTotal     = (UWORD)(mode->height + 8);
     mi->VerBlankSize = 8;
     mi->VerSyncStart = 2;
     mi->VerSyncSize  = 2;
     mi->pll1.Clock       = 98;
     mi->pll2.ClockDivide = 14;
-    mi->PixelClock   = (ULONG)AMIRFB_FIXED_WIDTH * AMIRFB_FIXED_HEIGHT * 60;
+    mi->PixelClock   = (ULONG)mode->width * mode->height * 60;
 
     res->P96ID[0] = 'A'; res->P96ID[1] = 'R'; res->P96ID[2] = 'F';
-    res->P96ID[3] = 'B'; res->P96ID[4] = '-'; res->P96ID[5] = '0';
-    for (i = 0; name[i] && i < MAXRESOLUTIONNAMELENGTH - 1; i++)
-        res->Name[i] = name[i];
+    res->P96ID[3] = 'B'; res->P96ID[4] = '-'; res->P96ID[5] = mode->p96id_suffix;
+    for (i = 0; mode->name[i] && i < MAXRESOLUTIONNAMELENGTH - 1; i++)
+        res->Name[i] = mode->name[i];
     res->Name[i] = '\0';
 
-    res->DisplayID      = AMIRFB_DISPLAY_ID;
-    res->Width          = AMIRFB_FIXED_WIDTH;
-    res->Height         = AMIRFB_FIXED_HEIGHT;
+    res->DisplayID      = mode->display_id;
+    res->Width          = mode->width;
+    res->Height         = mode->height;
     res->Flags          = P96F_PUBLIC;
     res->Modes[HICOLOR] = mi;
     res->BoardInfo      = bi;
 
     AddTail((struct List *)&bi->ResolutionsList, (struct Node *)res);
     return TRUE;
+}
+
+static BOOL AmirfbRegisterResolution(struct BoardInfo *bi)
+{
+    size_t i;
+    BOOL any_ok = FALSE;
+
+    for (i = 0; i < AMIRFB_NUM_MODES; i++)
+        any_ok |= AmirfbRegisterOneResolution(bi, &g_modes[i]);
+    return any_ok;
 }
 
 /* ---- FindCard / InitCard ------------------------------------------------
@@ -239,12 +295,26 @@ static void AmirfbSetDAC(struct BoardInfo *bi __asm("a0"),
     (void)bi; (void)unused; (void)format;
 }
 
-/* No CRTC: we offer exactly one mode, so there is nothing to program. */
+/* No CRTC to program (we have no real one). Per the ABI docs this is
+ * documented as the core's "activate this mode" call, and issue #29
+ * originally captured the active geometry here -- but live testing under
+ * this rtg.library (2026-07-26) proved SetGC is simply never invoked, on
+ * an amiberry Amiberry P96 test build, at boot OR on a live mode switch
+ * (confirmed via a file-based diagnostic log counting calls: zero, in
+ * either case). The real, reliable signal turned out to be render-op
+ * RenderInfo->BytesPerRow (see amirfb_capture_active_geometry below) --
+ * kept here too, harmlessly (bounds-checked in AmirfbCalculateBytesPerRow
+ * the same way), in case some other rtg.library build/version ever does
+ * call it. */
 static void AmirfbSetGC(struct BoardInfo *bi __asm("a0"),
                         struct ModeInfo *mi __asm("a1"),
                         BOOL border __asm("d0"))
 {
-    (void)bi; (void)mi; (void)border;
+    (void)bi; (void)border;
+    if (mi) {
+        g_amirfb_active_width  = mi->Width;
+        g_amirfb_active_height = mi->Height;
+    }
 }
 
 /* No scan-out register to reposition (single fixed-origin framebuffer;
@@ -269,14 +339,40 @@ static void AmirfbSetPanning(struct BoardInfo *bi __asm("a0"),
 
 /* Correctness-critical: the actual scan-out/render stride for a width in
  * our one format. Real logic, not a stub -- get this wrong and rendering
- * geometry breaks (docs/reference-rtg-gotchas.md #4). */
+ * geometry breaks (docs/reference-rtg-gotchas.md #4).
+ *
+ * Also opportunistically captures active geometry from mi, same as
+ * SetGC above and for the same reason (harmless when it fires, no worse
+ * than not capturing when it doesn't) -- but mi here is NOT always a
+ * live ModeInfo describing OUR board's real, active screen. Live testing
+ * (2026-07-26) caught g_amirfb_active_width/height poisoned to nonsense
+ * (tens of thousands of pixels) from a call here before any RFB
+ * connection had even happened, and separately caught this vector never
+ * once receiving a legitimate ModeInfo for an ENTIRE boot despite the
+ * board's real framebuffer visibly having switched size (confirmed by
+ * the resulting stride-mismatch corruption over RFB) -- neither this nor
+ * SetGC is a reliable "this mode is now active" signal on this
+ * rtg.library build. The real, reliable one is
+ * amirfb_capture_active_geometry (below, called from the render
+ * vectors), which derives width from RenderInfo->BytesPerRow -- a value
+ * every render op against our real framebuffer actually carries, rather
+ * than depending on any specific vector being called with a meaningful
+ * ModeInfo. Bounds-checked the same way this vector's mi is: only trust
+ * Width/Height within what we ourselves ever register
+ * (AMIRFB_MAX_WIDTH/HEIGHT, amirfb_card.h); out of range, leave
+ * g_amirfb_active_width/height exactly as they were. */
 static UWORD AmirfbCalculateBytesPerRow(struct BoardInfo *bi __asm("a0"),
                                         UWORD width __asm("d0"),
                                         UWORD unused __asm("d1"),
                                         struct ModeInfo *mi __asm("a1"),
                                         RGBFTYPE format __asm("d7"))
 {
-    (void)bi; (void)unused; (void)mi; (void)format;
+    (void)bi; (void)unused; (void)format;
+    if (mi && mi->Width > 0 && mi->Width <= AMIRFB_MAX_WIDTH &&
+        mi->Height > 0 && mi->Height <= AMIRFB_MAX_HEIGHT) {
+        g_amirfb_active_width  = mi->Width;
+        g_amirfb_active_height = mi->Height;
+    }
     return (UWORD)(width * AMIRFB_BYTESPERPIXEL);
 }
 
@@ -497,6 +593,40 @@ static APTR AmirfbAllocCardMemAbs(struct BoardInfo *bi __asm("a0"),
  * screen change: the safe direction to be wrong in is silently missing
  * an update to a buffer nobody's looking at, not corrupting the RFB
  * stream with content from it. */
+
+/* Active-geometry capture, take 2 (issue #29). Live testing (2026-07-26)
+ * showed BOTH SetGC (never fires at all) and AmirfbCalculateBytesPerRow
+ * (sometimes never fires with a legitimate ModeInfo for an entire boot,
+ * even though the board's real framebuffer geometry visibly changed --
+ * confirmed by the resulting stride-mismatch corruption over RFB) are
+ * unreliable "this mode is now active" signals. What every render op
+ * against our board's real framebuffer DOES reliably carry is
+ * ri->BytesPerRow -- the actual, current stride P96 is using right now,
+ * already trusted for reads elsewhere in this driver. Since every
+ * registered mode has a distinct width (g_modes above), width alone
+ * identifies which one is active -- no externally-supplied height
+ * needed, just a lookup in our own table. Called from every render
+ * vector below (FillRect/BlitRect directly; the rest via
+ * amirfb_push_generic_dirty) so whichever one fires first after a
+ * switch updates it, typically within the very next screen repaint. */
+static void amirfb_capture_active_geometry(struct BoardInfo *bi, struct RenderInfo *ri)
+{
+    UWORD width;
+    size_t i;
+
+    if (ri->Memory != (APTR)bi->MemoryBase || ri->BytesPerRow <= 0)
+        return;
+
+    width = (UWORD)(ri->BytesPerRow / AMIRFB_BYTESPERPIXEL);
+    for (i = 0; i < AMIRFB_NUM_MODES; i++) {
+        if (g_modes[i].width == width) {
+            g_amirfb_active_width  = g_modes[i].width;
+            g_amirfb_active_height = g_modes[i].height;
+            return;
+        }
+    }
+}
+
 static void AmirfbFillRect(struct BoardInfo *bi __asm("a0"),
                           struct RenderInfo *ri __asm("a1"),
                           WORD x __asm("d0"), WORD y __asm("d1"),
@@ -505,6 +635,7 @@ static void AmirfbFillRect(struct BoardInfo *bi __asm("a0"),
                           RGBFTYPE format __asm("d7"))
 {
     bi->FillRectDefault(bi, ri, x, y, w, h, color, mask, format);
+    amirfb_capture_active_geometry(bi, ri);
 
     if (ri->Memory == (APTR)bi->MemoryBase) {
         dirty_rec rec;
@@ -532,6 +663,7 @@ static void AmirfbBlitRect(struct BoardInfo *bi __asm("a0"),
                           UBYTE mask __asm("d6"), RGBFTYPE format __asm("d7"))
 {
     bi->BlitRectDefault(bi, ri, srcx, srcy, dstx, dsty, w, h, mask, format);
+    amirfb_capture_active_geometry(bi, ri);
 
     if (ri->Memory == (APTR)bi->MemoryBase) {
         dirty_rec rec;
@@ -561,15 +693,17 @@ static void amirfb_push_generic_dirty(struct BoardInfo *bi, struct RenderInfo *r
 {
     dirty_rec rec;
 
+    amirfb_capture_active_geometry(bi, ri);
+
     if (ri->Memory != (APTR)bi->MemoryBase)
         return;
 
     if (x < 0) { w += x; x = 0; }
     if (y < 0) { h += y; y = 0; }
-    if (w <= 0 || h <= 0 || x >= AMIRFB_FIXED_WIDTH || y >= AMIRFB_FIXED_HEIGHT)
+    if (w <= 0 || h <= 0 || x >= g_amirfb_active_width || y >= g_amirfb_active_height)
         return;
-    if (x + w > AMIRFB_FIXED_WIDTH)  w = AMIRFB_FIXED_WIDTH - x;
-    if (y + h > AMIRFB_FIXED_HEIGHT) h = AMIRFB_FIXED_HEIGHT - y;
+    if (x + w > g_amirfb_active_width)  w = g_amirfb_active_width - x;
+    if (y + h > g_amirfb_active_height) h = g_amirfb_active_height - y;
 
     memset(&rec, 0, sizeof(rec));
     rec.op = DIRTY_OP_GENERIC;
@@ -722,11 +856,13 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
     /* MaxHorValue/MaxVerValue are the max TOTAL (including blanking), which
      * must exceed the displayable MaxHorResolution/MaxVerResolution -- a
      * nominal ~5% overhead for sync/blanking, not a real CRTC total since
-     * we have no real CRTC. */
-    bi->MaxHorValue[HICOLOR]      = AMIRFB_FIXED_WIDTH + 40;
-    bi->MaxVerValue[HICOLOR]      = AMIRFB_FIXED_HEIGHT + 28;
-    bi->MaxHorResolution[HICOLOR] = AMIRFB_FIXED_WIDTH;
-    bi->MaxVerResolution[HICOLOR] = AMIRFB_FIXED_HEIGHT;
+     * we have no real CRTC. The capability ceiling itself is the largest
+     * of g_modes (issue #29, AMIRFB_MAX_WIDTH/HEIGHT in amirfb_card.h),
+     * not any one specific mode. */
+    bi->MaxHorValue[HICOLOR]      = AMIRFB_MAX_WIDTH + 40;
+    bi->MaxVerValue[HICOLOR]      = AMIRFB_MAX_HEIGHT + 28;
+    bi->MaxHorResolution[HICOLOR] = AMIRFB_MAX_WIDTH;
+    bi->MaxVerResolution[HICOLOR] = AMIRFB_MAX_HEIGHT;
     bi->PixelClockCount[HICOLOR]  = 1;
 
     bi->MaxMemorySize = bi->MemorySize;
