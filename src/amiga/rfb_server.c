@@ -150,6 +150,7 @@ struct conn {
     int first_update_pending; /* next answer must be a full baseline frame */
     int cursor_sent;          /* the one-shot Cursor pseudo-rect has gone out */
     int cursor_supported;     /* client's SetEncodings included -239 */
+    int hextile_supported;    /* client's SetEncodings included Hextile (5) */
     uint16_t width, height;   /* geometry this connection last announced to
                                * the client (issue #13) -- compared each
                                * loop iteration against the live
@@ -181,12 +182,13 @@ static void on_encodings(void *ctx, const int32_t *encodings, size_t count)
     struct conn *c = ctx;
     size_t i;
 
-    c->cursor_supported = 0;
+    c->cursor_supported  = 0;
+    c->hextile_supported = 0;
     for (i = 0; i < count; i++) {
-        if (encodings[i] == RFB_ENC_PSEUDO_CURSOR) {
+        if (encodings[i] == RFB_ENC_PSEUDO_CURSOR)
             c->cursor_supported = 1;
-            break;
-        }
+        else if (encodings[i] == RFB_ENC_HEXTILE)
+            c->hextile_supported = 1;
     }
 }
 
@@ -218,17 +220,22 @@ static const uint8_t g_cursor_mask[AMIRFB_CURSOR_SIZE * 2] = {
     0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 };
 
-/* Encodes the one-shot cursor rect as an addition to an in-progress
- * FramebufferUpdate message (caller has already written the header and
- * accounted for it in nrects). Colour is black in whatever format the
+/* Sends the one-shot cursor rect as its own complete, one-rect
+ * FramebufferUpdate message -- RFC 6143 has no requirement that related
+ * rects share a message, and keeping every physical rect self-contained
+ * (issue #36) means callers never need to predict a total rect count
+ * before any encoding happens. Colour is black in whatever format the
  * client negotiated -- always visible regardless of desktop colours. */
 static void amirfb_send_cursor_rect(struct conn *c)
 {
+    uint8_t hdr[4];
     uint8_t buf[RFB_RECT_HEADER_LEN + AMIRFB_CURSOR_SIZE * AMIRFB_CURSOR_SIZE * 4
                 + AMIRFB_CURSOR_SIZE * 2];
     uint32_t black = rfb_pixfmt_convert_pixel(0x0000, &c->pixfmt);
     size_t n = rfb_encode_cursor(buf, 0, 0, AMIRFB_CURSOR_SIZE, AMIRFB_CURSOR_SIZE,
                                  g_cursor_mask, black, &c->pixfmt);
+    if (sock_write(c, hdr, rfb_write_update_header(hdr, 1)) < 0)
+        return;
     sock_write(c, buf, n);
     c->cursor_sent = 1;
 }
@@ -237,9 +244,11 @@ static void amirfb_send_cursor_rect(struct conn *c)
  * arbitrary sub-rectangle of the shadow framebuffer -- one row at a time
  * via a small static staging buffer, not a whole-frame buffer, which at
  * worst case (32bpp) would be 800*600*4 = 1.92MB, eating most of the
- * proposal's stated 4MB-fast-minimum floor for nothing. Shared by the
- * full-frame baseline and by DIRTY_OP_GENERIC/PALETTE records, which have
- * no synthesis available and must be re-encoded from the shadow.
+ * proposal's stated 4MB-fast-minimum floor for nothing. The Raw path for
+ * amirfb_send_content (below) -- used when the client didn't advertise
+ * Hextile (issue #36), for the full-frame baseline and DIRTY_OP_GENERIC/
+ * PALETTE records alike, all of which have no synthesis available and
+ * must be re-encoded from the shadow.
  *
  * Real clients commonly negotiate their own preferred format instead of
  * accepting ServerInit's declared one (e.g. TigerVNC defaults to 32bpp
@@ -323,14 +332,81 @@ static void amirfb_send_shadow_rect(struct conn *c, uint16_t x, uint16_t y,
     }
 }
 
+/* Hextile alternative to amirfb_send_shadow_rect (issue #36): the workhorse
+ * re-encode path for DIRTY_OP_GENERIC/PALETTE records and full-frame
+ * baselines, which have no cheaper synthesis available. rfb_encode_hextile()
+ * sizes its output for the worst case (every tile needing all 255
+ * distinct-colour subrects) -- for a rect as large as the full screen that
+ * would be several megabytes, non-viable against the proposal's stated
+ * 4MB-fast-minimum floor. So instead of one call across the whole (x,y,w,h),
+ * this slices it into single-tile-row-tall strips (RFB_HEXTILE_TILE_SIZE
+ * pixels), each encoded into a small fixed buffer and sent as its own
+ * complete one-rect FramebufferUpdate message -- bounding the buffer to a
+ * fixed size regardless of how large the request is. RFC 6143 has no
+ * requirement that a logical update stay in one message; a client
+ * processes them sequentially, so this is invisible to any correct
+ * decoder. AMIRFB_HEXTILE_BUF_LEN is exactly the worst case for one such
+ * strip at the widest registered mode and the largest pixel format we
+ * support (32bpp): tiles-per-row * (1 + bytespp + 255*(bytespp+2)). */
+#define AMIRFB_HEXTILE_MAX_BYTESPP 4
+#define AMIRFB_HEXTILE_TILE_WORST_CASE \
+    (1 + AMIRFB_HEXTILE_MAX_BYTESPP + 255 * (AMIRFB_HEXTILE_MAX_BYTESPP + 2))
+#define AMIRFB_HEXTILE_TILES_PER_ROW \
+    ((AMIRFB_MAX_WIDTH + RFB_HEXTILE_TILE_SIZE - 1) / RFB_HEXTILE_TILE_SIZE)
+#define AMIRFB_HEXTILE_BUF_LEN \
+    (RFB_RECT_HEADER_LEN + AMIRFB_HEXTILE_TILES_PER_ROW * AMIRFB_HEXTILE_TILE_WORST_CASE)
+
+static void amirfb_send_shadow_rect_hextile(struct conn *c, uint16_t x, uint16_t y,
+                                            uint16_t w, uint16_t h)
+{
+    static uint8_t buf[AMIRFB_HEXTILE_BUF_LEN];
+    size_t stride = (size_t)g_amirfb_active_width * AMIRFB_BYTESPERPIXEL;
+    uint16_t row = 0;
+
+    while (row < h) {
+        uint16_t this_h = (uint16_t)(h - row);
+        uint8_t hdr[4];
+        size_t n;
+
+        if (this_h > RFB_HEXTILE_TILE_SIZE)
+            this_h = RFB_HEXTILE_TILE_SIZE;
+
+        n = rfb_encode_hextile(buf, g_framebuffer, stride, x,
+                               (uint16_t)(y + row), w, this_h, &c->pixfmt);
+        if (sock_write(c, hdr, rfb_write_update_header(hdr, 1)) < 0)
+            return;
+        if (sock_write(c, buf, n) < 0)
+            return;
+        row = (uint16_t)(row + this_h);
+    }
+}
+
+/* Dispatches a shadow-buffer re-encode to Hextile (if the client
+ * advertised it) or Raw (unchanged path, still a single message --
+ * amirfb_send_shadow_rect's own batching keeps its buffer small already,
+ * see its doc comment). Always sends at least one complete message, never
+ * appends to one the caller started -- see amirfb_send_cursor_rect and
+ * amirfb_send_dirty_rec for why every physical rect is self-contained. */
+static void amirfb_send_content(struct conn *c, uint16_t x, uint16_t y,
+                                uint16_t w, uint16_t h)
+{
+    if (c->hextile_supported) {
+        amirfb_send_shadow_rect_hextile(c, x, y, w, h);
+        return;
+    }
+
+    {
+        uint8_t hdr[4];
+        if (sock_write(c, hdr, rfb_write_update_header(hdr, 1)) < 0)
+            return;
+        amirfb_send_shadow_rect(c, x, y, w, h);
+    }
+}
+
 static void amirfb_send_full_frame(struct conn *c)
 {
-    int send_cursor = c->cursor_supported && !c->cursor_sent;
-    uint8_t hdr[4];
-
-    sock_write(c, hdr, rfb_write_update_header(hdr, (uint16_t)(send_cursor ? 2 : 1)));
-    amirfb_send_shadow_rect(c, 0, 0, g_amirfb_active_width, g_amirfb_active_height);
-    if (send_cursor)
+    amirfb_send_content(c, 0, 0, g_amirfb_active_width, g_amirfb_active_height);
+    if (c->cursor_supported && !c->cursor_sent)
         amirfb_send_cursor_rect(c);
 }
 
@@ -386,39 +462,52 @@ static int amirfb_handle_mode_switch(struct conn *c, rfb_session *sess)
     return 0;
 }
 
-/* Encode one drained dirty_rec as its own rectangle within an
- * already-started FramebufferUpdate message (the caller already sent the
- * header/nrects). FillRect/CopyRect synthesise directly from the op
- * record -- no pixel data read at all; anything else re-encodes from the
- * shadow buffer for just that rect. */
+/* Encode one drained dirty_rec as its own complete, self-contained
+ * FramebufferUpdate message (issue #36 -- previously the caller wrote one
+ * shared header up front sized for exactly one rect per record, which
+ * broke the moment a GENERIC/PALETTE record needed Hextile's multi-message
+ * batching; a single dirty_rec is not reliably bounded below full-screen
+ * size, see dirty_queue.c's own degrade-area check, which only applies
+ * once coalescing has already started). FillRect/CopyRect synthesise
+ * directly from the op record -- no pixel data read at all, always
+ * exactly one small message; anything else re-encodes from the shadow
+ * buffer via amirfb_send_content, which may be one message (Raw) or
+ * several (Hextile, batched). */
 static void amirfb_send_dirty_rec(struct conn *c, const dirty_rec *r)
 {
     switch (r->op) {
     case DIRTY_OP_FILLRECT: {
         /* header + num-subrects(4) + up to 4 bytes/pixel. */
+        uint8_t hdr[4];
         uint8_t buf[RFB_RECT_HEADER_LEN + 4 + 4];
         uint32_t color = rfb_pixfmt_convert_pixel((uint16_t)r->color, &c->pixfmt);
         size_t n = rfb_encode_rre_solid(buf, r->x, r->y, r->w, r->h, color, &c->pixfmt);
+        if (sock_write(c, hdr, rfb_write_update_header(hdr, 1)) < 0)
+            return;
         sock_write(c, buf, n);
         break;
     }
     case DIRTY_OP_COPYRECT: {
+        uint8_t hdr[4];
         uint8_t buf[RFB_RECT_HEADER_LEN + 4];
         size_t n = rfb_encode_copyrect(buf, r->x, r->y, r->w, r->h, r->src_x, r->src_y);
+        if (sock_write(c, hdr, rfb_write_update_header(hdr, 1)) < 0)
+            return;
         sock_write(c, buf, n);
         break;
     }
     case DIRTY_OP_GENERIC:
     case DIRTY_OP_PALETTE:
     default:
-        amirfb_send_shadow_rect(c, r->x, r->y, r->w, r->h);
+        amirfb_send_content(c, r->x, r->y, r->w, r->h);
         break;
     }
 }
 
 /* Drains the dirty queue (or takes the full-screen-dirty flag) and sends
- * whatever's pending as one FramebufferUpdate message, if there's an
- * unanswered request to satisfy. Called after every wake-up in
+ * whatever's pending as one or more FramebufferUpdate messages (issue #36:
+ * a Hextile re-encode may batch into several), if there's an unanswered
+ * request to satisfy. Called after every wake-up in
  * serve_connection's loop -- both client-request-driven (bytes arrived)
  * and dirty-signal-driven (a card hook pushed something) -- so it's a
  * cheap no-op check the rest of the time.
@@ -466,11 +555,13 @@ static void amirfb_try_send_update(struct conn *c)
     if (full) {
         amirfb_send_full_frame(c);
     } else {
-        uint8_t hdr[4];
+        /* No shared header/nrects here (issue #36) -- each drained record
+         * sends itself as one or more complete, self-contained messages
+         * via amirfb_send_dirty_rec, since a GENERIC/PALETTE record's
+         * Hextile re-encode may need more than one. */
         size_t i;
-        if (sock_write(c, hdr, rfb_write_update_header(hdr, (uint16_t)n)) == 0)
-            for (i = 0; i < n; i++)
-                amirfb_send_dirty_rec(c, &recs[i]);
+        for (i = 0; i < n; i++)
+            amirfb_send_dirty_rec(c, &recs[i]);
     }
     c->pending_request = 0;
 }
