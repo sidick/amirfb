@@ -669,7 +669,19 @@ static APTR AmirfbAllocCardMemAbs(struct BoardInfo *bi __asm("a0"),
  * height needed, just a lookup in our own table. Called from every render
  * vector below (FillRect/BlitRect directly; the rest via
  * amirfb_push_generic_dirty) so whichever one fires first after a
- * switch updates it, typically within the very next screen repaint. */
+ * switch updates it, typically within the very next screen repaint.
+ *
+ * bi->BitMapExtra (issue #19, real documented BoardInfo field, see
+ * include/p96sdk/boardinfo.h) was investigated live as a possible
+ * alternative height source for a future width-colliding-mode need
+ * (FakeNativeModes) -- confirmed live under this exact rtg.library
+ * (free P96 40.x, amiberry, 2026-07-26) via a temporary render-hook
+ * probe: it is reliably NULL at every render vector call (verified
+ * across an icon click, InvertRect firing, and several more clicks
+ * afterward -- never once non-NULL). Unlike uaegfx (a different core
+ * entirely -- see #19), this rtg.library does not populate it for
+ * third-party card drivers, at least not by render-hook time. Ruled
+ * out as a signal for this baseline; not retried here. */
 static void amirfb_capture_active_geometry(struct BoardInfo *bi, struct RenderInfo *ri)
 {
     UWORD width;
