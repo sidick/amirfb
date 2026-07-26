@@ -930,6 +930,50 @@ static void on_key(void *ctx, int down, uint32_t keysym)
     }
 }
 
+/* Sweeps every key/qualifier/button this connection left held and injects
+ * the matching release -- called on every exit path from serve_connection's
+ * loop (issue #40). A client that disconnects mid-keypress (network drop,
+ * viewer killed) never sends the KeyUp/ButtonUp that would normally get
+ * here via on_key/on_pointer, so without this the Amiga is left with keys
+ * logically held (e.g. a stuck Shift) until unrelated local input clears
+ * it -- the per-connection resets at the top of the next serve_connection
+ * only clear our own bookkeeping, never the OS-side key state. Mirrors
+ * on_key's own up-path and on_pointer's own button-transition path exactly,
+ * just for every held item at once rather than one just-received event.
+ *
+ * Live-verified (2026-07-26, amiberry): a KeyEvent-down for Shift with no
+ * matching up, followed by an abrupt RST disconnect (not a clean FIN, to
+ * genuinely simulate a crashed/killed viewer), produced exactly one
+ * released held-key entry on the next wake-up; a PointerEvent-down for
+ * the left button under the same abrupt-disconnect treatment was
+ * correctly seen as a held button. Both released cleanly with no crash
+ * and no effect on the next connection. */
+static void amirfb_release_all_held(void)
+{
+    int i;
+
+    for (i = 0; i < AMIRFB_MAX_HELD_KEYS; i++) {
+        struct held_key *hk = &g_held_keys[i];
+        size_t j;
+
+        if (!hk->in_use)
+            continue;
+        for (j = 0; j < (size_t)hk->npairs; j++) {
+            amirfb_send_rawkey(hk->codes[j], 1);
+            amirfb_qualifier_release(hk->quals[j]);
+        }
+        hk->in_use = 0;
+    }
+
+    if (g_last_buttons & 0x01)
+        amirfb_send_rawmouse(0, 0, 0, IECODE_LBUTTON | IECODE_UP_PREFIX);
+    if (g_last_buttons & 0x02)
+        amirfb_send_rawmouse(0, 0, 0, IECODE_MBUTTON | IECODE_UP_PREFIX);
+    if (g_last_buttons & 0x04)
+        amirfb_send_rawmouse(0, 0, 0, IECODE_RBUTTON | IECODE_UP_PREFIX);
+    g_last_buttons = 0;
+}
+
 /* VNC Authentication's challenge just needs to never repeat within this
  * process's lifetime (replay prevention) -- it doesn't need to be
  * cryptographically unpredictable, since the scheme's own security
@@ -1090,6 +1134,12 @@ static void serve_connection(int fd)
          * newly answerable. */
         amirfb_try_send_update(&c);
     }
+
+    /* Every exit path above (WaitSelect error, recv failure/EOF, a
+     * protocol error, an un-announceable mode switch) lands here -- release
+     * anything this connection left held before the caller closes the
+     * socket (issue #40). */
+    amirfb_release_all_held();
 }
 
 void AmirfbServerTask(void)
