@@ -346,14 +346,18 @@ static void AmirfbSetDAC(struct BoardInfo *bi __asm("a0"),
 /* No CRTC to program (we have no real one). Per the ABI docs this is
  * documented as the core's "activate this mode" call, and issue #29
  * originally captured the active geometry here -- but live testing under
- * this rtg.library (2026-07-26) proved SetGC is simply never invoked, on
- * an amiberry Amiberry P96 test build, at boot OR on a live mode switch
- * (confirmed via a file-based diagnostic log counting calls: zero, in
- * either case). The real, reliable signal turned out to be render-op
+ * this rtg.library (2026-07-25/26) proved SetGC is simply never invoked,
+ * confirmed under BOTH free P96 40.x (amiberry) and a real iComp P96
+ * 3.6.2 install (rtg.library 43.x, Simon's own licence) -- zero calls,
+ * at boot or on a live mode switch, on either version. Not a
+ * version-specific gap: more likely never invoked at all for a loaded
+ * third-party card in this kind of setup (boots directly onto our
+ * board's mode rather than switching to it live, which may be handled
+ * differently). The real, reliable signal turned out to be render-op
  * RenderInfo->BytesPerRow (see amirfb_capture_active_geometry below) --
  * kept here too, harmlessly (bounds-checked in AmirfbCalculateBytesPerRow
- * the same way), in case some other rtg.library build/version ever does
- * call it. */
+ * the same way), in case some other rtg.library build/configuration
+ * ever does call it. */
 static void AmirfbSetGC(struct BoardInfo *bi __asm("a0"),
                         struct ModeInfo *mi __asm("a1"),
                         BOOL border __asm("d0"))
@@ -403,7 +407,14 @@ static void AmirfbSetPanning(struct BoardInfo *bi __asm("a0"),
  * amirfb_capture_active_geometry (below, called from the render
  * vectors), which derives width from RenderInfo->BytesPerRow -- a value
  * every render op against our real framebuffer actually carries, on
- * every P96 version. */
+ * every P96 version.
+ *
+ * CONFIRMED live (2026-07-26) against a real iComp P96 3.6.2 install
+ * (rtg.library 43.x, Simon's own licence): d1/mi arrive correctly
+ * populated (800x600, matching the real active mode) -- the exact
+ * opposite of the free 40.x baseline's garbage/absent parameter. The
+ * version gate above is doing real work, not just guarding against a
+ * hypothetical: this is confirmed version drift, not merely suspected. */
 static UWORD AmirfbCalculateBytesPerRow(struct BoardInfo *bi __asm("a0"),
                                         UWORD width __asm("d0"),
                                         UWORD height_331 __asm("d1"),
@@ -674,14 +685,18 @@ static APTR AmirfbAllocCardMemAbs(struct BoardInfo *bi __asm("a0"),
  * bi->BitMapExtra (issue #19, real documented BoardInfo field, see
  * include/p96sdk/boardinfo.h) was investigated live as a possible
  * alternative height source for a future width-colliding-mode need
- * (FakeNativeModes) -- confirmed live under this exact rtg.library
- * (free P96 40.x, amiberry, 2026-07-26) via a temporary render-hook
- * probe: it is reliably NULL at every render vector call (verified
- * across an icon click, InvertRect firing, and several more clicks
- * afterward -- never once non-NULL). Unlike uaegfx (a different core
- * entirely -- see #19), this rtg.library does not populate it for
- * third-party card drivers, at least not by render-hook time. Ruled
- * out as a signal for this baseline; not retried here. */
+ * (FakeNativeModes): reliably NULL at every render vector call under
+ * free P96 40.x (2026-07-26, verified across an icon click -- fires
+ * AmirfbInvertRect, per issue #7 -- and several more clicks, never once
+ * non-NULL). RE-TESTED (2026-07-26) against a real iComp P96 3.6.2
+ * install (rtg.library 43.x, Simon's own licence) specifically to rule
+ * out version drift as the cause (the same drift that DOES explain
+ * CalculateBytesPerRow's ModeInfo, see above and issue #20) -- still
+ * NULL. So this is NOT version drift: something else about how P96
+ * populates BitMapExtra (likely tied to a bitmap-allocation model this
+ * board's single fixed always-resident arena doesn't participate in,
+ * unlike uaegfx's) rules it out on both cores tested. Ruled out as a
+ * signal for this board's architecture; not retried here. */
 static void amirfb_capture_active_geometry(struct BoardInfo *bi, struct RenderInfo *ri)
 {
     UWORD width;
