@@ -151,6 +151,8 @@ struct conn {
     int cursor_sent;          /* the one-shot Cursor pseudo-rect has gone out */
     int cursor_supported;     /* client's SetEncodings included -239 */
     int hextile_supported;    /* client's SetEncodings included Hextile (5) */
+    int rre_supported;        /* client's SetEncodings included RRE (2) */
+    int copyrect_supported;   /* client's SetEncodings included CopyRect (1) */
     uint16_t width, height;   /* geometry this connection last announced to
                                * the client (issue #13) -- compared each
                                * loop iteration against the live
@@ -182,13 +184,19 @@ static void on_encodings(void *ctx, const int32_t *encodings, size_t count)
     struct conn *c = ctx;
     size_t i;
 
-    c->cursor_supported  = 0;
-    c->hextile_supported = 0;
+    c->cursor_supported    = 0;
+    c->hextile_supported   = 0;
+    c->rre_supported       = 0;
+    c->copyrect_supported  = 0;
     for (i = 0; i < count; i++) {
         if (encodings[i] == RFB_ENC_PSEUDO_CURSOR)
             c->cursor_supported = 1;
         else if (encodings[i] == RFB_ENC_HEXTILE)
             c->hextile_supported = 1;
+        else if (encodings[i] == RFB_ENC_RRE)
+            c->rre_supported = 1;
+        else if (encodings[i] == RFB_ENC_COPYRECT)
+            c->copyrect_supported = 1;
     }
 }
 
@@ -476,26 +484,50 @@ static int amirfb_handle_mode_switch(struct conn *c, rfb_session *sess)
 static void amirfb_send_dirty_rec(struct conn *c, const dirty_rec *r)
 {
     switch (r->op) {
-    case DIRTY_OP_FILLRECT: {
-        /* header + num-subrects(4) + up to 4 bytes/pixel. */
-        uint8_t hdr[4];
-        uint8_t buf[RFB_RECT_HEADER_LEN + 4 + 4];
-        uint32_t color = rfb_pixfmt_convert_pixel((uint16_t)r->color, &c->pixfmt);
-        size_t n = rfb_encode_rre_solid(buf, r->x, r->y, r->w, r->h, color, &c->pixfmt);
-        if (sock_write(c, hdr, rfb_write_update_header(hdr, 1)) < 0)
-            return;
-        sock_write(c, buf, n);
+    case DIRTY_OP_FILLRECT:
+        /* RFC 6143 only obliges a client to support Raw -- a client that
+         * omitted RRE from SetEncodings would be within its rights to
+         * reject it (issue #37). Degrading to the shadow-buffer re-encode
+         * path is cheap and correct: the pixels are already right in the
+         * framebuffer regardless of which wire encoding describes them,
+         * since RRE here is purely a synthesis shortcut (no pixel read),
+         * not the only way to represent this rect. */
+        if (!c->rre_supported) {
+            amirfb_send_content(c, r->x, r->y, r->w, r->h);
+            break;
+        }
+        {
+            /* header + num-subrects(4) + up to 4 bytes/pixel. */
+            uint8_t hdr[4];
+            uint8_t buf[RFB_RECT_HEADER_LEN + 4 + 4];
+            uint32_t color = rfb_pixfmt_convert_pixel((uint16_t)r->color, &c->pixfmt);
+            size_t n = rfb_encode_rre_solid(buf, r->x, r->y, r->w, r->h, color, &c->pixfmt);
+            if (sock_write(c, hdr, rfb_write_update_header(hdr, 1)) < 0)
+                return;
+            sock_write(c, buf, n);
+        }
         break;
-    }
-    case DIRTY_OP_COPYRECT: {
-        uint8_t hdr[4];
-        uint8_t buf[RFB_RECT_HEADER_LEN + 4];
-        size_t n = rfb_encode_copyrect(buf, r->x, r->y, r->w, r->h, r->src_x, r->src_y);
-        if (sock_write(c, hdr, rfb_write_update_header(hdr, 1)) < 0)
-            return;
-        sock_write(c, buf, n);
+    case DIRTY_OP_COPYRECT:
+        /* Same reasoning as FillRect above -- CopyRect is a synthesis
+         * shortcut too (no pixel read from either the source or
+         * destination), and the destination pixels are already correct
+         * in the shadow framebuffer (the card's *Default renderer already
+         * performed the real blit), so re-encoding the destination rect
+         * from the shadow is a fully correct fallback, not an
+         * approximation. */
+        if (!c->copyrect_supported) {
+            amirfb_send_content(c, r->x, r->y, r->w, r->h);
+            break;
+        }
+        {
+            uint8_t hdr[4];
+            uint8_t buf[RFB_RECT_HEADER_LEN + 4];
+            size_t n = rfb_encode_copyrect(buf, r->x, r->y, r->w, r->h, r->src_x, r->src_y);
+            if (sock_write(c, hdr, rfb_write_update_header(hdr, 1)) < 0)
+                return;
+            sock_write(c, buf, n);
+        }
         break;
-    }
     case DIRTY_OP_GENERIC:
     case DIRTY_OP_PALETTE:
     default:
