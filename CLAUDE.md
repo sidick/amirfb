@@ -73,10 +73,14 @@ don't relitigate) and `docs/implementation-plan.md` (phases, reused assets).
   permanently set (the amiberry GUI writes this same explicit
   `TCP://0.0.0.0:1234` form when you configure serial-to-TCP through its
   settings panel; the bare `TCP://` we set by hand is equivalent —
-  empty host/port just defaults to `0.0.0.0:1234`). Listens on
-  **`[::1]:1234` (IPv6 loopback only** — `127.0.0.1` gets
-  connection-refused) despite the `0.0.0.0` in the config string.
-  Verified live end-to-end with `tools/probe/serialtest.c`. The `/wait`
+  empty host/port just defaults to `0.0.0.0:1234`). **The bind family
+  varies between launches**: observed live as IPv6-loopback-only
+  `[::1]:1234` (with `127.0.0.1` connection-refused) on one occasion
+  and as IPv4 `*:1234` (with `[::1]` never connecting) on another
+  (2026-07-26) — try `127.0.0.1` first, fall back to `::1`, or check
+  with `lsof -nP -iTCP:1234`. Verified live end-to-end with
+  `tools/probe/serialtest.c`. See also the `amiberry-live-testing`
+  skill (`.claude/skills/`) for the full live-test workflow. The `/wait`
   suffix (the GUI's "wait for connection" option, producing
   `TCP://0.0.0.0:1234/wait`) has worked for Simon before and is fine to
   use — the SIGABRT seen once was from switching to it on an already-
