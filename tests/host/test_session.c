@@ -541,6 +541,8 @@ static void test_vnc_auth_success_38(void)
     CHECK(sink.outlen == 4);
     CHECK(rfb_get_u32(sink.out) == RFB_SEC_RESULT_OK);
     CHECK(!rfb_session_established(&s));   /* still need ClientInit */
+    /* issue #41: the caller's rate-limiting signal. */
+    CHECK(s.auth_ok && !s.auth_failed);
 
     sink.outlen = 0;
     msg[0] = 1;                            /* ClientInit: shared */
@@ -571,6 +573,23 @@ static void test_vnc_auth_wrong_password_38(void)
     CHECK(rfb_get_u32(sink.out) == RFB_SEC_RESULT_FAILED);
     CHECK(rfb_get_u32(sink.out + 4) == 0);
     CHECK(!rfb_session_established(&s));
+    /* issue #41: the caller's rate-limiting signal. */
+    CHECK(s.auth_failed && !s.auth_ok);
+}
+
+/* issue #41: a connection that never attempts auth at all (no password
+ * configured) must not look like either an auth success or an auth
+ * failure to the caller's rate-limiting counter. */
+static void test_no_password_no_auth_signal(void)
+{
+    rfb_session s;
+    rfb_session_cfg cfg;
+
+    reset_sink();
+    cfg_800x600(&cfg);   /* no password */
+    CHECK(rfb_session_start(&s, &cfg, &OPS, NULL) == 0);
+    CHECK(rfb_session_input(&s, (const uint8_t *)"RFB 003.008\n", 12) == 0);
+    CHECK(!s.auth_ok && !s.auth_failed);
 }
 
 static void test_vnc_auth_33(void)
@@ -635,6 +654,7 @@ int main(void)
     test_vnc_auth_wrong_password_38();
     test_vnc_auth_33();
     test_no_password_means_none_only();
+    test_no_password_no_auth_signal();
     test_notify_resize_ext_desktop_size();
     test_notify_resize_plain_desktop_size();
     test_notify_resize_unsupported_client();

@@ -68,6 +68,16 @@ typedef struct rfb_session {
     rfb_pixfmt client_pixfmt;   /* starts as server format */
     int32_t encodings[RFB_SESSION_MAX_ENCODINGS];
     size_t num_encodings;
+    /* Set once, only on a rejected/accepted VNC Authentication response
+     * respectively (both stay 0 on a connection that never attempted
+     * auth at all, e.g. no password configured, or that ended for some
+     * other protocol reason before an auth response arrived) -- lets the
+     * caller rate-limit repeated auth failures across connections (issue
+     * #41), resetting specifically on a proven-correct password rather
+     * than on any non-failing connection, without rfb_session itself
+     * owning any cross-connection state or timing policy. */
+    int auth_failed;
+    int auth_ok;
 
     /* -- internal -- */
     rfb_session_cfg cfg;

@@ -216,6 +216,7 @@ static int handle_auth_response(rfb_session *s)
         return -1;
 
     if (!ok) {
+        s->auth_failed = 1;
         if (s->version == RFB_VER_3_8) {
             /* Reason-length only; an empty reason string is fine. */
             uint8_t zero_len[4] = { 0, 0, 0, 0 };
@@ -225,6 +226,7 @@ static int handle_auth_response(rfb_session *s)
         return -1;
     }
 
+    s->auth_ok = 1;
     s->state = ST_WAIT_CLIENT_INIT;
     s->inlen = 0;
     s->need = 1;

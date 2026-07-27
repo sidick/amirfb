@@ -1215,7 +1215,17 @@ static void amirfb_fill_random(void *ctx, uint8_t *buf, size_t len)
     }
 }
 
-static void serve_connection(int fd)
+/* Auth outcome of one connection, for the accept loop's rate limiting
+ * (issue #41) -- distinct from "connection ended" alone, since a
+ * connection can end for many unrelated reasons without ever attempting
+ * auth (no password configured, client hung up early, an unrelated
+ * protocol error). */
+#define AMIRFB_CONN_AUTH_NONE   0  /* no auth attempted this connection */
+#define AMIRFB_CONN_AUTH_FAILED 1  /* VNC Authentication rejected */
+#define AMIRFB_CONN_AUTH_OK     2  /* VNC Authentication accepted */
+
+/* Returns one of the AMIRFB_CONN_AUTH_* values above. */
+static int serve_connection(int fd)
 {
     struct conn c;
     rfb_session sess;
@@ -1282,7 +1292,7 @@ static void serve_connection(int fd)
     if (rfb_session_start(&sess, &cfg, &ops, &c) < 0) {
         KPrintF((CONST_STRPTR)"amirfb: serve_connection: rfb_session_start failed, fd=%ld\n",
                 (LONG)fd);
-        return;
+        return AMIRFB_CONN_AUTH_NONE;
     }
 
     /* Fresh connection: discard any dirty state accumulated before this
@@ -1407,13 +1417,31 @@ static void serve_connection(int fd)
      * anything this connection left held before the caller closes the
      * socket (issue #40). */
     amirfb_release_all_held();
+    if (sess.auth_failed)
+        return AMIRFB_CONN_AUTH_FAILED;
+    if (sess.auth_ok)
+        return AMIRFB_CONN_AUTH_OK;
+    return AMIRFB_CONN_AUTH_NONE;
 }
+
+/* Rate-limits repeated VNC Authentication failures (issue #41,
+ * docs/codebase-analysis.md observation 6): without a password
+ * configured this never engages (serve_connection only ever returns
+ * AMIRFB_CONN_AUTH_FAILED after an actual rejected attempt). A fixed
+ * delay, not doubling -- simple, and the DES-56 ceiling this is
+ * defending doesn't call for anything more elaborate; docs/proposal.md's
+ * settled security posture (no encryption, tunnel for hostile networks)
+ * already carries the real weight here, this is just a brake against
+ * unlimited unattended guessing. */
+#define AMIRFB_AUTH_FAIL_THRESHOLD    5
+#define AMIRFB_AUTH_FAIL_DELAY_TICKS 150   /* 3 seconds at 50 ticks/sec */
 
 void AmirfbServerTask(void)
 {
     int lfd = -1;
     int tries;
     int one = 1;
+    int consecutive_auth_failures = 0;
     struct sockaddr_in addr;
 
     /* g_dirty_queue starts implicitly zeroed (static global, no explicit
@@ -1478,7 +1506,19 @@ void AmirfbServerTask(void)
             (LONG)AMIRFB_RFB_PORT);
 
     for (;;) {
-        int fd = accept(lfd, NULL, NULL);
+        int fd;
+        int auth_result;
+
+        /* Applied before accept(), not before answering the connection
+         * that tripped the threshold -- penalises the NEXT attempt, so a
+         * client that just failed doesn't get to immediately retry at
+         * full speed, and a legitimate client connecting fresh (no
+         * failures of its own yet) is never delayed by someone else's
+         * guessing. */
+        if (consecutive_auth_failures >= AMIRFB_AUTH_FAIL_THRESHOLD)
+            Delay(AMIRFB_AUTH_FAIL_DELAY_TICKS);
+
+        fd = accept(lfd, NULL, NULL);
         if (fd < 0)
             continue;
         /* RFB is a stream of small, latency-sensitive messages (pointer/key
@@ -1490,7 +1530,11 @@ void AmirfbServerTask(void)
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (char *)&one, sizeof(one));
         KPrintF((CONST_STRPTR)"amirfb: AmirfbServerTask: client connected, fd=%ld\n",
                 (LONG)fd);
-        serve_connection(fd);
+        auth_result = serve_connection(fd);
+        if (auth_result == AMIRFB_CONN_AUTH_FAILED)
+            consecutive_auth_failures++;
+        else if (auth_result == AMIRFB_CONN_AUTH_OK)
+            consecutive_auth_failures = 0;
         KPrintF((CONST_STRPTR)"amirfb: AmirfbServerTask: client disconnected, fd=%ld\n",
                 (LONG)fd);
         CloseSocket(fd);
