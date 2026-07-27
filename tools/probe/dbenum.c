@@ -1,10 +1,9 @@
 /*
  * dbenum -- generically enumerate every ModeID graphics.library knows
  * about (native + P96-injected), independent of any hardcoded ModeID
- * guesses. Companion to p96-experiment's dbdump.c (which dumps specific,
- * hardcoded uaegfx-scheme IDs) -- this is a plain NextDisplayInfo() walk,
- * so it works against any board including ones with an unknown ModeID
- * scheme (ours).
+ * guesses -- unlike tools that dump specific, hardcoded uaegfx-scheme
+ * IDs, this is a plain NextDisplayInfo() walk, so it works against any
+ * board including ones with an unknown ModeID scheme (ours).
  *
  * For each entry: ModeID, DIMS (Nominal width/height, per
  * docs/reference-rtg-gotchas.md #6 -- GetDisplayInfoData divides the

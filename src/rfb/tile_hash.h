@@ -3,8 +3,8 @@
  * (Phase 3, issue #10).
  *
  * Direct CPU writes into a locked bitmap (p96LockBitMap) are genuinely
- * invisible to a card driver: per ~/src/p96-experiment's own reference
- * implementation of the engine side of this same ABI, p96LockBitMap
+ * invisible to a card driver: per a clean-room reference implementation
+ * of the engine side of this same ABI, p96LockBitMap
  * fills the caller's RenderInfo directly from the bitmap's structures
  * and hands back a pointer -- no BoardInfo vector is ever called, so
  * there's no hook a driver could use to even know a lock happened, let

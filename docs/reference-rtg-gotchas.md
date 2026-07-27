@@ -1,7 +1,7 @@
 <!--
 Copyright 2026 Simon Dick
 SPDX-License-Identifier: Apache-2.0
-Part of p96-experiment — a clean-room reimplementation of the Picasso96 RTG stack.
+Internal reference notes on the Picasso96 RTG stack ABI.
 Interface facts (register conventions, struct offsets, DisplayInfo tags/values) were
 derived by black-box probing on the guest and from the CC-BY 4.0 Picasso96 SDK
 (c) Jens Schoenfeld / Thomas Richter (iComp). No card/chip driver source was authored;

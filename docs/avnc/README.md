@@ -121,6 +121,6 @@ board a screen landed on.
 - Run beta6b under amiberry (needs 040/060+MMU config — note JIT/MMU
   emulation caveats) to observe its P96 integration live.
 - Behavioural comparison once our P1.2 card exists (mode lists, CheckBoards
-  output, init order via p96-experiment's probe tools).
+  output, init order via our own probe tools).
 - No source is available, and we keep clean-room discipline: observable
   behaviour and documentation only, no disassembly of the binaries.

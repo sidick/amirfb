@@ -260,9 +260,9 @@ comment on #34 (plus the P96 version-drift facts as a comment on #20).
   study notes are tracked as issue #25 with material under `docs/avnc/`.
   AmiRFB deliberately differs in using tile-hashing rather than
   MMU-based dirty detection.
-- **`~/src/p96-experiment`** implements the *engine* side of the same
-  BoardInfo ABI; its docs are vendored here as `docs/reference-*.md` and
-  are the source of most loader-path and ABI-gotcha knowledge.
+- **`docs/reference-*.md`** are internal notes on the BoardInfo ABI —
+  the source of most loader-path and ABI-gotcha knowledge, treated as
+  hypotheses to verify live rather than gospel.
 - **amiberry's uaegfx driver** (`src/osdep/picasso96.cpp`) served as the
   working reference for mode registration and DisplayID spacing — both
   resolved live bugs here.

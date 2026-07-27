@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Build a minimal Picasso96Settings (FORM P96S) file for testing whether
 an explicit resolution entry gets amirfb an 800x600 mode registered
-(docs/p1.2-mode-registration-findings.md). Format per
-~/src/p96-experiment/docs/picasso96-settings-format.md, verified
-byte-for-byte against a real Picasso96Mode-written file.
+(docs/p1.2-mode-registration-findings.md). Format verified byte-for-byte
+against a real Picasso96Mode-written file.
 
 Usage: make_settings.py <output-path> [board-name]
 """

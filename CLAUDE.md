@@ -11,13 +11,13 @@ don't relitigate) and `docs/implementation-plan.md` (phases, reused assets).
 
 - We are on the **driver side** of the BoardInfo ABI, under a stock free
   Picasso96 (rtg.library v40.x baseline). iComp-P96-only features gate at
-  runtime. `~/src/p96-experiment` implements the *engine* side of the same
-  ABI and is the best source of loader-path knowledge, probe tools, and
-  gotchas (`docs/reference-*.md` here are copies of its docs).
+  runtime. `docs/reference-*.md` are internal notes on loader-path
+  behaviour, probe tooling, and RTG gotchas — treat their claims as
+  hypotheses to verify live, not gospel.
 - Headers in `include/p96sdk/` are the **official P96 card SDK** (CC-BY 4.0,
   see NOTICE) — verbatim, never edit them. Include with `-Iinclude/p96sdk`
   (they use `<boardinfo.h>`, `<settings.h>`, `<libraries/Picasso96.h>`).
-- `~/src/p96-experiment/P96CardDevelop.lha` is the **official iComp
+- `~/Downloads/P96CardDevelop.lha` is the **official iComp
   card-developer SDK archive** (CC-BY 4.0, same license as `include/p96sdk/`
   — our vendored `boardinfo.h` is byte-identical to the copy inside it).
   Beyond the headers, it contains a **real, complete, shipped reference

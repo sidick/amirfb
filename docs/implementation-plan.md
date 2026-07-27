@@ -6,13 +6,9 @@ assets, toolchain, and test infrastructure inherited from sibling projects.
 
 ## 1. What we are building, and where it sits
 
-A Picasso96 **card driver** (`amirfb.card`) plus support pieces. Unlike
-`~/src/p96-experiment` — which reimplements the *engine* side (rtg.library /
-Picasso96API.library) — AmiRFB sits on the **driver side** of the BoardInfo
-ABI, underneath a stock Picasso96 installation (free 2.1b-era release as
-baseline). The two projects are complementary: AmiRFB runs under real/free
-P96 today, and later under the p96-experiment engine as a second test
-configuration, since both speak the same byte-exact BoardInfo contract.
+A Picasso96 **card driver** (`amirfb.card`) plus support pieces. AmiRFB sits
+on the **driver side** of the BoardInfo ABI, underneath a stock Picasso96
+installation (free 2.1b-era release as baseline).
 
 **Prior art (proposal update, 2026-07):** Denis Spach's **Avnc** (beta,
 1999–2001) proved this exact architecture on period hardware — a VNC server
@@ -42,11 +38,11 @@ Deliverables (from the proposal, unchanged in scope):
 
 | Asset | Source | Use |
 |---|---|---|
-| `include/p96sdk/` (boardinfo.h/.i, settings.h/.i, libraries/Picasso96.h/.i, chip proto/clib/inline headers, macros.i, lvo_p96.i) | **Official P96 card dev SDK** (P96CardDevelop + P96Develop 3.6.0, CC-BY 4.0), extracted in `~/src/p96-experiment/p96-archives/` | Our ABI contract — verbatim official headers, GCC-compatible as shipped. p96-experiment's clean-room `boardinfo.h` (DWARF-verified sizeof==2442) remains available as a cross-check. |
-| `docs/reference-boardinfo-abi.md`, `docs/reference-rtg-gotchas.md` | p96-experiment | Copied reference docs — read before touching card init. |
-| `tools/amigacc` | p96-experiment | Docker cross-compile wrapper (`stefanreinauer/amiga-gcc`, bebbo GCC 6.5). Copied. |
-| `PiccoloSD64.card.asm` + card SDK headers | `~/src/p96-experiment/p96-archives/P96CardDevelop/` | Reference card driver — the canonical answer for entry-point semantics. Referenced, not copied. |
-| `examples/p96boot.c`, `rtg_board.c` | p96-experiment | How the engine loads a card (FindCard/InitCard call order) — our init sequence must satisfy it. |
+| `include/p96sdk/` (boardinfo.h/.i, settings.h/.i, libraries/Picasso96.h/.i, chip proto/clib/inline headers, macros.i, lvo_p96.i) | **Official P96 card dev SDK** (P96CardDevelop + P96Develop 3.6.0, CC-BY 4.0), extracted from `~/Downloads/P96CardDevelop.lha` | Our ABI contract — verbatim official headers, GCC-compatible as shipped. |
+| `docs/reference-boardinfo-abi.md`, `docs/reference-rtg-gotchas.md` | Internal | Internal reference notes — read before touching card init. |
+| `tools/amigacc` | Docker cross-compile wrapper (`stefanreinauer/amiga-gcc`, bebbo GCC 6.5) | Copied. |
+| `PiccoloSD64.card.asm` + card SDK headers | `~/Downloads/P96CardDevelop.lha` | Reference card driver — the canonical answer for entry-point semantics. Referenced, not copied. |
+| FindCard/InitCard call order | Internal research notes | How a P96 engine loads a card — our init sequence must satisfy it. |
 | Makefile shape: host `CC` + `M68K_CC`, Docker targets, lha packaging | amiauth | Replicated here. |
 | `src/core` (portable) vs `src/amiga` (OS-only) split | amiauth | Here: `src/rfb` (portable, host-tested) vs `src/card` + `src/amiga`. |
 | ENV:/ENVARC: prefs pattern (`GetVar`/`SetVar`) | `~/src/amiauth/src/amiga/prefs.c` | For prefs editor + MAXMEM env mirror (Phase 3/4). |
@@ -112,8 +108,8 @@ amirfb/
 ├── docs/
 │   ├── proposal.md            # the source proposal (design authority)
 │   ├── implementation-plan.md # this file
-│   ├── reference-boardinfo-abi.md   # from p96-experiment
-│   └── reference-rtg-gotchas.md     # from p96-experiment
+│   ├── reference-boardinfo-abi.md   # internal reference notes
+│   └── reference-rtg-gotchas.md     # internal reference notes
 ├── include/
 │   └── p96sdk/                # official P96 SDK headers (CC-BY 4.0, verbatim)
 │       ├── boardinfo.h/.i     # BoardInfo ABI + card/chip entry points
@@ -130,7 +126,7 @@ amirfb/
 │   ├── card/                  # amirfb.card — m68k only, real (not skeleton)
 │   │   ├── amirfb_card.c      # AUTOINIT library + FindCard/InitCard + vectors
 │   │   ├── amirfb_card.h      # fixed Phase 1 geometry (800x600 R5G6B5)
-│   │   └── libstart.S         # run-guard entry (offset 0), p96-experiment pattern
+│   │   └── libstart.S         # run-guard entry (offset 0)
 │   └── amiga/                 # server task, input injection, prefs — m68k only
 │       └── (Phase 1+)
 ├── tests/
@@ -347,13 +343,12 @@ that exists).
 ## 8. Open questions / risks (tracked, not blocking scaffold)
 
 1. Free-P96 card-init undocumented corners (Phase 1 risk) — mitigate by
-   probing with p96-experiment tooling early; their plan/docs already map
-   much of the loader path, and the Avnc study (P1.0) may answer the rest —
-   its driver initialised against exactly this era of P96.
+   probing early with our own tooling, and the Avnc study (P1.0) may answer
+   the rest — its driver initialised against exactly this era of P96.
 2. iComp-era feature gates to enumerate during Phase 1 with both SDKs.
 3. Name: "AmiRFB" is a working title; repo is `amirfb` — fine for now.
-4. License for this repo: not yet chosen (p96-experiment uses Apache-2.0 +
-   CC-BY notice for SDK-derived headers; the NOTICE here already covers the
+4. License for this repo: not yet chosen (Apache-2.0 + CC-BY notice for
+   SDK-derived headers is one candidate; the NOTICE here already covers the
    headers). Decide before first public release.
 5. ~~amiberry guest-listener specifics: confirm bsdsocket emulation exposes
    a guest listening socket on the host loopback~~ **Resolved**: confirmed
