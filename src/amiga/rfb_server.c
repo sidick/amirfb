@@ -71,6 +71,10 @@ struct Library *KeymapBase;
 #define AMIRFB_BSDSOCKET_RETRIES  30   /* ~30s at 1s/try: stack may not be
                                         * up yet this early in boot */
 
+/* g_framebuffer, g_dirty_queue and g_tile_hashes (below) are plain
+ * globals rather than bi->CardData fields -- deliberate, not an
+ * oversight: see the comment at g_amirfb_password's declaration in
+ * src/card/amirfb_card.c for the full reasoning (issue #52). */
 static UBYTE *g_framebuffer;
 
 void AmirfbServerSetFramebuffer(UBYTE *framebuffer)

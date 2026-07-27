@@ -13,6 +13,11 @@
  * NEVER a valid library base in that context (per-instance state lives in
  * BoardInfo, e.g. CardData[16], not in library globals). FindCard/InitCard
  * are ordinary library calls, so THEY do receive a6 = our CardBase.
+ * That's the general ABI rule; this driver deliberately does NOT follow
+ * it for its own per-board state (g_amirfb_password/g_amirfb_active_
+ * geometry below, g_framebuffer/g_dirty_queue/g_tile_hashes in
+ * src/amiga/rfb_server.c) -- see the comment at g_amirfb_password's
+ * declaration below for why (issue #52).
  *
  * Phase 1 scope (P1.2): FindCard reserves a fixed-size fast-RAM arena;
  * InitCard implements every vector the ABI marks as "driver
@@ -107,6 +112,44 @@
 struct ExecBase  *SysBase;
 struct DosLibrary *DOSBase;
 
+/* Deliberate deviation from the "per-instance state lives in BoardInfo,
+ * not library globals" rule stated at the top of this file (issue #52):
+ * g_amirfb_password/g_amirfb_active_geometry here, and g_framebuffer/
+ * g_dirty_queue/g_tile_hashes in src/amiga/rfb_server.c, are all plain
+ * globals in this resident segment, not bi->CardData[16] fields. Two
+ * independent reasons, either one sufficient on its own:
+ *
+ *   1. Reachability: bi->CardData is only reachable from code holding a
+ *      valid BoardInfo*, which every card hook receives (a0) but the
+ *      separately-spawned RFB server process never does -- it isn't
+ *      invoked through the BoardInfo function table at all (see
+ *      CreateNewProcTags in InitCard). Routing it through CardData would
+ *      still require handing the server process a BoardInfo* somehow,
+ *      which just relocates the "how do two contexts share state"
+ *      problem rather than solving it -- and AmigaOS has no per-process
+ *      address space isolation to route around in the first place: any
+ *      resident data segment (this one included) is already reachable
+ *      from every task/process in the system with no pointer-threading
+ *      needed, which is exactly why DOSBase above is a plain global too
+ *      ("the spawned server process's Delay() reuses it... since it
+ *      shares this same resident data segment").
+ *   2. Capacity: CardData is a fixed ULONG[16], 64 bytes total. The
+ *      state that actually needs sharing does not fit: g_dirty_queue
+ *      alone is ~660 bytes (32 dirty_rec slots), g_tile_hashes up to
+ *      ~3KB at max resolution (AMIRFB_TILE_HASH_MAX_TILES uint32_t
+ *      hashes) -- roughly 60x over budget combined. CardData's real
+ *      purpose (letting rtg.library load several instances of one
+ *      driver for several boards without their state colliding) doesn't
+ *      even apply here regardless of size: this driver only ever
+ *      supports being loaded for a single board.
+ *
+ * Considered and rejected while reviewing this: moving to CardData
+ * wouldn't actually reduce global-state usage, since the server process
+ * would still need at least one global (a captured BoardInfo*) to reach
+ * it -- it would only add a level of indirection and a hard size
+ * ceiling the real state already exceeds, for no isolation benefit a
+ * single-board driver can use. Globals are correct here, not merely
+ * convenient. */
 char g_amirfb_password[AMIRFB_PASSWORD_MAXLEN + 1];
 
 /* g_modes[0]'s dimensions -- sane default before the card hooks have ever

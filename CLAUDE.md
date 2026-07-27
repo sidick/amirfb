@@ -39,7 +39,14 @@ don't relitigate) and `docs/implementation-plan.md` (phases, reused assets).
   host clang/LSP diagnostics about missing `<exec/...>` headers there are
   expected noise.
 - In card entry points called through the BoardInfo function table, a6 is
-  NOT a library base; all per-board state hangs off `bi->CardData`.
+  NOT a library base; all per-board state hangs off `bi->CardData`. **This
+  driver deliberately doesn't follow that for its own shared state**
+  (`g_amirfb_password`/`g_amirfb_active_geometry`/`g_framebuffer`/
+  `g_dirty_queue`/`g_tile_hashes` are plain globals) — see the comment at
+  `g_amirfb_password`'s declaration in `src/card/amirfb_card.c` (issue
+  #52): the spawned RFB server process has no `BoardInfo*` to reach
+  `CardData` with, and the real state (~3.7KB) doesn't fit in
+  `CardData`'s 64-byte `ULONG[16]` budget regardless.
 - **Card hooks never touch the network.** They run in the rendering task's
   context (sometimes interrupt time, often under layer/Intuition locks):
   enqueue an op record into the interrupt-safe single-writer ring buffer
