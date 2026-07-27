@@ -1,5 +1,3 @@
-#include <string.h>
-
 #include "dirty_queue.h"
 
 /* head/tail are monotonically increasing counters, never masked
@@ -41,11 +39,28 @@ static void union_rect_into(dirty_rec *dst, const dirty_rec *src)
     dst->op = DIRTY_OP_GENERIC;
 }
 
+/* Called from the consumer (server task) on every new connection AND every
+ * detected mode switch -- NOT just once at cold start, despite dirty_rec's
+ * own header comment suggesting that. The producer (render task, via card
+ * hooks) can call dirty_queue_push() at any time with no lock, so this must
+ * never touch producer-owned fields (tail, recs[]) -- a memset(q, 0, ...)
+ * here raced against a concurrent push() can tear tail/recs[], leaving
+ * dirty_queue_pop() handing back a garbage rect (wrong x/y/w/h) that gets
+ * Hextile-encoded and sent to the client -- confirmed live as TigerVNC's
+ * "Hextile out of bounds" surviving even after fixing the separate
+ * amirfb_send_full_frame geometry-reread bug. Only touch consumer-owned
+ * head (same "catch up to tail, discard anything queued" the doc comment
+ * promises, done the same safe way dirty_queue_take_full_screen() already
+ * does it) and the two fields a consumer write to is already the documented
+ * contract for (full_screen_dirty: producer sets, consumer clears -- see
+ * the struct's own comment; screen_w/screen_h: benign if the producer's
+ * concurrent read in push()'s degrade-area check tears, unlike tail/recs). */
 void dirty_queue_init(dirty_queue *q, uint16_t screen_w, uint16_t screen_h)
 {
-    memset(q, 0, sizeof(*q));
     q->screen_w = screen_w;
     q->screen_h = screen_h;
+    q->full_screen_dirty = 0;
+    q->head = q->tail;
 }
 
 /* Once a coalesced rect covers this much of the screen's area, treat it

@@ -156,8 +156,8 @@ struct conn {
     uint16_t width, height;   /* geometry this connection last announced to
                                * the client (issue #13) -- compared each
                                * loop iteration against the live
-                               * g_amirfb_active_width/height globals to
-                               * detect a mid-connection mode switch. */
+                               * g_amirfb_active_geometry global to detect
+                               * a mid-connection mode switch. */
 };
 
 static int sock_write(void *ctx, const uint8_t *buf, size_t len)
@@ -279,8 +279,15 @@ static void amirfb_send_shadow_rect(struct conn *c, uint16_t x, uint16_t y,
      * the static array's max-mode bound -- AmirfbCalculateBytesPerRow
      * computes the same width*bytesperpixel for whatever mode is active,
      * and g_framebuffer is bi->MemoryBase itself (see
-     * AmirfbServerSetFramebuffer), so this must match it exactly. */
-    size_t stride = (size_t)g_amirfb_active_width * AMIRFB_BYTESPERPIXEL;
+     * AmirfbServerSetFramebuffer), so this must match it exactly. Uses
+     * c->width -- NOT a fresh g_amirfb_active_geometry read -- for the
+     * same reason as the periodic tile_hash_scan call in serve_connection:
+     * an independent re-read here could observe a newer width than
+     * whatever geometry the rect being sent (x/y/w/h, the caller's
+     * parameters) was actually computed against, misaligning every row
+     * read from g_framebuffer. c->width is always consistent with
+     * whatever's currently being sent, by construction. */
+    size_t stride = (size_t)c->width * AMIRFB_BYTESPERPIXEL;
     const uint8_t *src = g_framebuffer + (size_t)y * stride + (size_t)x * AMIRFB_BYTESPERPIXEL;
     uint16_t row = 0;
 
@@ -353,12 +360,31 @@ static void amirfb_send_shadow_rect(struct conn *c, uint16_t x, uint16_t y,
  * fixed size regardless of how large the request is. RFC 6143 has no
  * requirement that a logical update stay in one message; a client
  * processes them sequentially, so this is invisible to any correct
- * decoder. AMIRFB_HEXTILE_BUF_LEN is exactly the worst case for one such
+ * decoder.
+ *
+ * AMIRFB_HEXTILE_BUF_LEN is meant to be exactly the worst case for one such
  * strip at the widest registered mode and the largest pixel format we
- * support (32bpp): tiles-per-row * (1 + bytespp + 255*(bytespp+2)). */
+ * support (32bpp). It previously UNDERCOUNTED by one byte per tile: a
+ * non-solid tile's real worst case (SUBRECTS_COLOURED, see
+ * hex_encode_tile() in rfb_encode.c) is subenc(1) + bg-pixel(bytespp) +
+ * num-subrects(1) + 255 * (colour(bytespp) + xy(1) + wh(1)) -- TWO leading
+ * 1-byte fields (subenc, then separately the subrect count written right
+ * before hex_emit_runs), not one. The old formula's leading "1" only
+ * accounted for subenc and silently dropped the count byte. For
+ * AMIRFB_HEXTILE_TILES_PER_ROW=64 (1024/16) that under-sized the static
+ * `buf` below by up to 64 bytes whenever a row of tiles collectively hit
+ * their true worst case (dense, highly multi-coloured content -- most
+ * likely exactly during a full-frame resend right after a mode switch,
+ * when Workbench redraws everything fresh) -- a real static-buffer
+ * overflow corrupting whatever global happens to sit after `buf` in the
+ * BSS segment, which could then surface as a completely unrelated-looking
+ * fault later (plausibly explaining the still-intermittent Hextile-out-
+ * of-bounds disconnect, issue #28, surviving three separate geometry-race
+ * fixes in this same investigation -- this bug doesn't need any race at
+ * all to trigger, just sufficiently colourful pixel data). */
 #define AMIRFB_HEXTILE_MAX_BYTESPP 4
 #define AMIRFB_HEXTILE_TILE_WORST_CASE \
-    (1 + AMIRFB_HEXTILE_MAX_BYTESPP + 255 * (AMIRFB_HEXTILE_MAX_BYTESPP + 2))
+    (2 + AMIRFB_HEXTILE_MAX_BYTESPP + 255 * (AMIRFB_HEXTILE_MAX_BYTESPP + 2))
 #define AMIRFB_HEXTILE_TILES_PER_ROW \
     ((AMIRFB_MAX_WIDTH + RFB_HEXTILE_TILE_SIZE - 1) / RFB_HEXTILE_TILE_SIZE)
 #define AMIRFB_HEXTILE_BUF_LEN \
@@ -368,7 +394,9 @@ static void amirfb_send_shadow_rect_hextile(struct conn *c, uint16_t x, uint16_t
                                             uint16_t w, uint16_t h)
 {
     static uint8_t buf[AMIRFB_HEXTILE_BUF_LEN];
-    size_t stride = (size_t)g_amirfb_active_width * AMIRFB_BYTESPERPIXEL;
+    /* Uses c->width, not a fresh g_amirfb_active_geometry read -- see
+     * amirfb_send_shadow_rect's identical comment. */
+    size_t stride = (size_t)c->width * AMIRFB_BYTESPERPIXEL;
     uint16_t row = 0;
 
     while (row < h) {
@@ -411,17 +439,25 @@ static void amirfb_send_content(struct conn *c, uint16_t x, uint16_t y,
     }
 }
 
+/* Uses c->width/c->height -- the geometry already announced to THIS
+ * client (set once at connect, updated exactly once per resize in
+ * amirfb_handle_mode_switch) -- never the raw g_amirfb_active_geometry
+ * global directly. That global can be updated again by the producer at
+ * any time (no lock, single-writer ring buffer); re-reading it here would
+ * risk sending a rect sized differently from what a just-sent resize
+ * announcement told the client to expect, which a correct client reports
+ * as a decode error (seen live as TigerVNC's "Hextile out of bounds"). */
 static void amirfb_send_full_frame(struct conn *c)
 {
-    amirfb_send_content(c, 0, 0, g_amirfb_active_width, g_amirfb_active_height);
+    amirfb_send_content(c, 0, 0, c->width, c->height);
     if (c->cursor_supported && !c->cursor_sent)
         amirfb_send_cursor_rect(c);
 }
 
 /* Detects and handles an Amiga screen-mode switch happening mid-connection
- * (issue #13): the card hooks update g_amirfb_active_width/height
+ * (issue #13): the card hooks update g_amirfb_active_geometry
  * asynchronously (see amirfb_capture_active_geometry), so each loop
- * iteration compares them against this connection's own last-known
+ * iteration compares it against this connection's own last-known
  * geometry. On a change:
  *
  *   1. Re-primes the dirty queue and tile-hash baseline at the new size,
@@ -448,8 +484,14 @@ static void amirfb_send_full_frame(struct conn *c)
  * "no change to handle"). */
 static int amirfb_handle_mode_switch(struct conn *c, rfb_session *sess)
 {
-    uint16_t new_w = g_amirfb_active_width;
-    uint16_t new_h = g_amirfb_active_height;
+    /* One read of the packed geometry (see amirfb_card.h), not two
+     * separate global reads -- this used to read g_amirfb_active_width
+     * and g_amirfb_active_height as two independent globals, which could
+     * observe a torn pair (old width with new height, or vice versa) if
+     * the card hooks' update landed in between the two reads. */
+    ULONG geom = g_amirfb_active_geometry;
+    uint16_t new_w = AMIRFB_GEOMETRY_WIDTH(geom);
+    uint16_t new_h = AMIRFB_GEOMETRY_HEIGHT(geom);
 
     if (new_w == c->width && new_h == c->height)
         return 0;
@@ -480,9 +522,39 @@ static int amirfb_handle_mode_switch(struct conn *c, rfb_session *sess)
  * directly from the op record -- no pixel data read at all, always
  * exactly one small message; anything else re-encodes from the shadow
  * buffer via amirfb_send_content, which may be one message (Raw) or
- * several (Hextile, batched). */
+ * several (Hextile, batched).
+ *
+ * Final defensive bounds check (issue #28): every producer-side push site
+ * is now clamped against the active geometry at push time (see
+ * amirfb_clamp_to_screen in amirfb_card.c), and every consumer-side
+ * geometry read is now a single atomic load consistent with c->width/
+ * c->height -- but the producer (card hooks) can run "sometimes at
+ * interrupt time" with no lock, so a hook reading geometry for its own
+ * clamp, getting preempted mid-computation by a DIFFERENT hook or
+ * interrupt that changes the geometry, then resuming and pushing a
+ * dirty_rec computed against the now-stale geometry it read earlier, is
+ * not fully ruled out by any fix so far -- and dirty_queue_init()'s
+ * catch-up (issue #28) can only discard what was ALREADY queued at the
+ * moment it runs, not a push landing just after. Rather than chase an
+ * ever-narrower race on the producer side, this is a structural backstop
+ * on the consumer side: whatever a dirty_rec claims, never send bytes
+ * describing a rect that doesn't fit what THIS client has actually been
+ * told the desktop size is. Cheap (a few comparisons) and a no-op for
+ * every legitimately-in-bounds record. */
 static void amirfb_send_dirty_rec(struct conn *c, const dirty_rec *r)
 {
+    dirty_rec clamped = *r;
+
+    if (clamped.x >= c->width || clamped.y >= c->height)
+        return;
+    if ((uint32_t)clamped.x + clamped.w > c->width)
+        clamped.w = (uint16_t)(c->width - clamped.x);
+    if ((uint32_t)clamped.y + clamped.h > c->height)
+        clamped.h = (uint16_t)(c->height - clamped.y);
+    if (clamped.w == 0 || clamped.h == 0)
+        return;
+    r = &clamped;
+
     switch (r->op) {
     case DIRTY_OP_FILLRECT:
         /* RFC 6143 only obliges a client to support Raw -- a client that
@@ -515,7 +587,17 @@ static void amirfb_send_dirty_rec(struct conn *c, const dirty_rec *r)
          * performed the real blit), so re-encoding the destination rect
          * from the shadow is a fully correct fallback, not an
          * approximation. */
-        if (!c->copyrect_supported) {
+        /* The destination (r->x/y/w/h) was already validated against
+         * c->width/c->height by the clamp above this switch, but the
+         * SOURCE (r->src_x/src_y) hasn't been -- and the producer-side
+         * validation added in amirfb_card.c's AmirfbBlitRect is a
+         * defence, not a proof: same backstop reasoning as the clamp
+         * above (issue #28, independent review). Fall back to the
+         * always-correct re-encode-from-shadow path if the source
+         * doesn't fit either. */
+        if (!c->copyrect_supported ||
+            (uint32_t)r->src_x + r->w > c->width ||
+            (uint32_t)r->src_y + r->h > c->height) {
             amirfb_send_content(c, r->x, r->y, r->w, r->h);
             break;
         }
@@ -1130,15 +1212,21 @@ static void serve_connection(int fd)
     rfb_session_ops ops;
     uint8_t buf[256];
     long n;
-
-    memset(&cfg, 0, sizeof(cfg));
-    /* Whatever mode is active right now (issue #29) -- read once here for
-     * the initial ServerInit; a mode switch mid-connection is handled by
+    /* Whatever mode is active right now (issue #29) -- read once here,
+     * as a single read of the packed geometry (see amirfb_card.h) rather
+     * than two separate global reads, and reused for BOTH cfg.width/height
+     * (the ServerInit dimensions) and c.width/height (this connection's
+     * own tracked geometry) below so the two can never disagree with each
+     * other even if a mode switch lands between setting one and the
+     * other. A mode switch mid-connection is handled by
      * amirfb_handle_mode_switch() in the loop below (issue #13), which
      * announces the change via rfb_session_notify_resize() rather than
      * anything read here needing to track it live. */
-    cfg.width  = g_amirfb_active_width;
-    cfg.height = g_amirfb_active_height;
+    ULONG init_geom = g_amirfb_active_geometry;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.width  = AMIRFB_GEOMETRY_WIDTH(init_geom);
+    cfg.height = AMIRFB_GEOMETRY_HEIGHT(init_geom);
     rfb_pixfmt_r5g6b5(&cfg.pixfmt);
     cfg.name     = "AmiRFB";
     cfg.name_len = 6;
@@ -1167,8 +1255,18 @@ static void serve_connection(int fd)
     c.first_update_pending = 1;
     c.cursor_sent          = 0;
     c.cursor_supported     = 0;
-    c.width  = g_amirfb_active_width;
-    c.height = g_amirfb_active_height;
+    /* These three were previously left as stack garbage until the
+     * client's SetEncodings message is processed (on_encodings sets
+     * them, but only from then on) -- found in an independent review
+     * (issue #28): any send path reached before that point (e.g. a
+     * client sending an early FramebufferUpdateRequest before
+     * SetEncodings, which nothing here enforces against) would consult
+     * uninitialized memory to decide which encoding to use. */
+    c.hextile_supported    = 0;
+    c.rre_supported        = 0;
+    c.copyrect_supported   = 0;
+    c.width  = AMIRFB_GEOMETRY_WIDTH(init_geom);
+    c.height = AMIRFB_GEOMETRY_HEIGHT(init_geom);
     rfb_pixfmt_r5g6b5(&c.pixfmt);
     if (rfb_session_start(&sess, &cfg, &ops, &c) < 0) {
         KPrintF((CONST_STRPTR)"amirfb: serve_connection: rfb_session_start failed, fd=%ld\n",
@@ -1180,18 +1278,28 @@ static void serve_connection(int fd)
      * client connected (or left over from a previous one, since the
      * queue is global) -- first_update_pending forces a full baseline
      * frame regardless of what's drained here. Re-initialising (rather
-     * than draining) also re-applies the *current* g_amirfb_active_width/
-     * height to the queue's screen_w/h (issue #29): dirty_queue_init was
-     * previously only ever called once at server startup, which could
-     * race AmirfbSetGC's very first mode-activation capture -- doing it
+     * than draining) also re-applies the *current* geometry to the
+     * queue's screen_w/h (issue #29): dirty_queue_init was previously
+     * only ever called once at server startup, which could race the
+     * card hooks' very first mode-activation capture -- doing it
      * per-connection instead means every connection, even the first,
      * always sees the real active mode's dimensions. Also re-primes the
      * tile-hash baseline to the screen's current content: that baseline
      * frame already covers everything up to this instant, so only
-     * genuinely new changes from here on need a tile-hash-driven resend. */
-    dirty_queue_init(&g_dirty_queue, g_amirfb_active_width, g_amirfb_active_height);
-    tile_hash_scan(g_framebuffer, (size_t)g_amirfb_active_width * AMIRFB_BYTESPERPIXEL,
-                  g_amirfb_active_width, g_amirfb_active_height, g_tile_hashes, NULL, NULL);
+     * genuinely new changes from here on need a tile-hash-driven resend.
+     *
+     * Reuses init_geom (captured once at function entry) rather than
+     * re-reading g_amirfb_active_geometry here -- keeps this baseline
+     * consistent with cfg.width/height and c.width/height above, not
+     * just internally consistent with itself. */
+    {
+        uint16_t init_w = AMIRFB_GEOMETRY_WIDTH(init_geom);
+        uint16_t init_h = AMIRFB_GEOMETRY_HEIGHT(init_geom);
+
+        dirty_queue_init(&g_dirty_queue, init_w, init_h);
+        tile_hash_scan(g_framebuffer, (size_t)init_w * AMIRFB_BYTESPERPIXEL,
+                      init_w, init_h, g_tile_hashes, NULL, NULL);
+    }
 
     for (;;) {
         fd_set readfds;
@@ -1231,8 +1339,8 @@ static void serve_connection(int fd)
          * switch is asynchronous to both client bytes and the dirty
          * signal. Must run before the timeout-driven tile-hash scan below
          * -- that scan always reads the live (possibly just-changed)
-         * g_amirfb_active_width/height, so re-priming the hash baseline
-         * here first is what stops it from comparing new-geometry tiles
+         * g_amirfb_active_geometry, so re-priming the hash baseline here
+         * first is what stops it from comparing new-geometry tiles
          * against an old-geometry baseline (which would misreport
          * everywhere as changed). See amirfb_handle_mode_switch (issue #13). */
         if (amirfb_handle_mode_switch(&c, &sess) < 0)
@@ -1245,12 +1353,37 @@ static void serve_connection(int fd)
          * buffer but produces zero hook records for it -- issue #10).
          * Pushes discovered changes straight into g_dirty_queue; no
          * Signal() needed since amirfb_try_send_update() runs right below
-         * in this same iteration. */
+         * in this same iteration.
+         *
+         * Uses c->width/c->height -- NOT a fresh g_amirfb_active_geometry
+         * read -- deliberately, and this one took several rounds to find
+         * (issue #28): even after the geometry read itself became a single
+         * atomic load (no more torn width/height pairs), this call site
+         * still independently re-read the *global* here, one full loop
+         * iteration after amirfb_handle_mode_switch() above already took
+         * its own independent snapshot of the same global earlier in this
+         * same iteration. If the producer updates the geometry in the
+         * narrow gap between those two reads, handle_mode_switch's
+         * snapshot is the OLD size (so it sees no change, announces
+         * nothing, c->width/height stay at the old size) while this scan's
+         * later snapshot is the NEW size -- scanning and pushing dirty
+         * tiles shaped for the new geometry one full iteration before the
+         * client has been told about it. That is exactly the "rect exceeds
+         * the last-announced desktop size" condition a real client reports
+         * as a decode error, just one iteration ahead of the mode-switch
+         * announcement instead of after it -- indistinguishable from the
+         * bugs already fixed here without tracing the exact iteration it
+         * happened on. Using c->width/c->height instead is safe by
+         * construction: amirfb_handle_mode_switch() always runs first in
+         * this same iteration and updates it to match any detected switch
+         * before this line ever executes, so it can never be newer than
+         * what has actually been announced. */
         if (!FD_ISSET(fd, &readfds) &&
-            !(g_dirty_signal_num >= 0 && (sigmask & (1UL << g_dirty_signal_num))))
-            tile_hash_scan(g_framebuffer, (size_t)g_amirfb_active_width * AMIRFB_BYTESPERPIXEL,
-                          g_amirfb_active_width, g_amirfb_active_height, g_tile_hashes,
+            !(g_dirty_signal_num >= 0 && (sigmask & (1UL << g_dirty_signal_num)))) {
+            tile_hash_scan(g_framebuffer, (size_t)c.width * AMIRFB_BYTESPERPIXEL,
+                          c.width, c.height, g_tile_hashes,
                           amirfb_tile_changed, NULL);
+        }
 
         /* Checked on every wake-up regardless of which event fired: a
          * client request and new dirty data can each make the other

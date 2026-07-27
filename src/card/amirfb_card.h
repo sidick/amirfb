@@ -6,11 +6,11 @@
  * LibResolution/ModeInfo (see g_modes in amirfb_card.c), all at this one
  * fixed depth -- colour-depth changes (8-bit CLUT, issue #11) are a
  * separate, later increment, not this one. AMIRFB_DEFAULT_WIDTH/HEIGHT is
- * just the fallback g_amirfb_active_width/height start out at, before
- * AmirfbSetGC has ever captured which mode the core actually activated
- * (matches g_modes[0], today's original 800x600 mode) -- it does NOT mean
- * "the only mode" any more. MAXMEM/MAXDEPTH-driven mode *list* generation
- * is still Phase 3, issue #12.
+ * just the fallback g_amirfb_active_geometry starts out packed as, before
+ * the card hooks have ever captured which mode the core actually
+ * activated (matches g_modes[0], today's original 800x600 mode) -- it
+ * does NOT mean "the only mode" any more. MAXMEM/MAXDEPTH-driven mode
+ * *list* generation is still Phase 3, issue #12.
  */
 #ifndef AMIRFB_CARD_H
 #define AMIRFB_CARD_H
@@ -29,14 +29,36 @@
 #define AMIRFB_MAX_WIDTH  1024
 #define AMIRFB_MAX_HEIGHT 768
 
-/* The currently-active mode's geometry, per AmirfbSetGC's capture (the
- * core's "activate this mode" call -- see its own comment in
- * amirfb_card.c). Read by both the card hooks (dirty-rect clamping) and
- * the RFB server task (ServerInit dimensions, shadow-buffer stride,
- * tile-hash geometry) -- same resident data segment, no IPC needed, same
- * pattern as g_amirfb_password below. Defined in amirfb_card.c. */
-extern UWORD g_amirfb_active_width;
-extern UWORD g_amirfb_active_height;
+/* The currently-active mode's geometry, per amirfb_capture_active_geometry's
+ * capture (see its own comment in amirfb_card.c -- AmirfbSetGC never
+ * actually fires in practice). Read by both the card hooks (dirty-rect
+ * clamping) and the RFB server task (ServerInit dimensions, shadow-buffer
+ * stride, tile-hash geometry) -- same resident data segment, no IPC
+ * needed, same pattern as g_amirfb_password below.
+ *
+ * Packed as one ULONG (width in the high UWORD, height in the low UWORD)
+ * -- NOT two separate UWORDs -- so that updating both together is a
+ * single aligned 32-bit store, atomic with respect to interrupts and
+ * other tasks on 68k (an instruction can't be interrupted mid-execution).
+ * This matters because the card hooks that update this run "sometimes
+ * interrupt time" (see CLAUDE.md's architecture notes) where Forbid()/
+ * Permit() would be illegal to call -- two separate UWORD stores here
+ * previously let a reader on the separate RFB server task observe a torn
+ * pair (old width with new height, or vice versa) describing a
+ * combination that matches no real registered mode, which a Hextile
+ * re-encode against that bogus geometry then reported client-side as
+ * "Hextile out of bounds" (issue #28) -- intermittently, since it only
+ * manifests if a reader's two-word read lands in the exact gap between
+ * the writer's two stores. ALWAYS go through
+ * AMIRFB_PACK_GEOMETRY/AMIRFB_GEOMETRY_WIDTH/AMIRFB_GEOMETRY_HEIGHT --
+ * reading width and height as two separate expressions (even back to
+ * back) reintroduces exactly this bug. Defined in amirfb_card.c. */
+extern ULONG g_amirfb_active_geometry;
+
+#define AMIRFB_PACK_GEOMETRY(w, h) \
+    (((ULONG)(UWORD)(w) << 16) | (ULONG)(UWORD)(h))
+#define AMIRFB_GEOMETRY_WIDTH(g)  ((UWORD)((g) >> 16))
+#define AMIRFB_GEOMETRY_HEIGHT(g) ((UWORD)((g) & 0xFFFFu))
 
 /* Total VRAM declared to P96 (bi->MemorySize) -- deliberately larger than
  * even the largest registered mode's exact framebuffer (1024x768x2 =

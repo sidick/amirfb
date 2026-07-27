@@ -5,8 +5,8 @@
  * LIBS:Picasso96/amirfb.card when a monitor icon carries BOARDTYPE=amirfb
  * (docs/implementation-plan.md P1.2/P1.3 -- we ship no monitor binary of
  * our own; see issue #2/#3). Library boilerplate (ROMTag/AUTOINIT/
- * Open-Close-Expunge) follows the same pattern already proven in
- * ~/src/p96-experiment/src/rtg/rtg_library.c for this exact toolchain.
+ * Open-Close-Expunge) follows the same pattern already proven to work
+ * for this exact toolchain.
  *
  * Vector-call convention throughout (docs/reference-boardinfo-abi.md
  * SS4/SS1): every BoardInfo vector takes a0 = struct BoardInfo *; a6 is
@@ -26,8 +26,8 @@
  *
  * Multiple resolutions (issue #29, 2026-07-26): InitCard now registers
  * three modes (g_modes below) at the one fixed R5G6B5 depth, not just
- * 800x600 -- AmirfbSetGC captures whichever the core actually activates
- * into g_amirfb_active_width/height (amirfb_card.h), which the RFB server
+ * 800x600 -- the card hooks capture whichever the core actually activates
+ * into g_amirfb_active_geometry (amirfb_card.h), which the RFB server
  * task reads instead of a compile-time constant. Colour-depth changes
  * (8-bit CLUT, issue #11) are a separate, later increment.
  *
@@ -109,10 +109,11 @@ struct DosLibrary *DOSBase;
 
 char g_amirfb_password[AMIRFB_PASSWORD_MAXLEN + 1];
 
-/* g_modes[0]'s dimensions -- sane default before AmirfbSetGC has ever
- * captured a real activation (see amirfb_card.h). */
-UWORD g_amirfb_active_width  = AMIRFB_DEFAULT_WIDTH;
-UWORD g_amirfb_active_height = AMIRFB_DEFAULT_HEIGHT;
+/* g_modes[0]'s dimensions -- sane default before the card hooks have ever
+ * captured a real activation (see amirfb_card.h -- packed, not two
+ * separate UWORDs, so every update is a single atomic store). */
+ULONG g_amirfb_active_geometry =
+    AMIRFB_PACK_GEOMETRY(AMIRFB_DEFAULT_WIDTH, AMIRFB_DEFAULT_HEIGHT);
 
 /* rtg.library's lib_Version, captured in InitCard (0 until then / if not
  * found). Some BoardInfo vector *parameters* only exist from specific P96
@@ -355,17 +356,25 @@ static void AmirfbSetDAC(struct BoardInfo *bi __asm("a0"),
  * board's mode rather than switching to it live, which may be handled
  * differently). The real, reliable signal turned out to be render-op
  * RenderInfo->BytesPerRow (see amirfb_capture_active_geometry below) --
- * kept here too, harmlessly (bounds-checked in AmirfbCalculateBytesPerRow
- * the same way), in case some other rtg.library build/configuration
- * ever does call it. */
+ * kept here too, harmlessly, in case some other rtg.library build/
+ * configuration ever does call it. Bounds-checked the same way
+ * AmirfbCalculateBytesPerRow already is (2026-07-27: found this one
+ * WASN'T actually, despite this comment already claiming it was --
+ * mi->Width/Height fed straight into g_amirfb_active_geometry
+ * unconditionally. Same poisoned-mi hazard documented on
+ * AmirfbCalculateBytesPerRow below applies here too if this ever does
+ * fire: an out-of-range width/height would overflow rfb_server.c's
+ * g_tile_hashes[], which is fixed-sized for AMIRFB_MAX_WIDTH/HEIGHT on
+ * the documented invariant that tile_hash_scan() is only ever called
+ * with bounds-checked geometry). */
 static void AmirfbSetGC(struct BoardInfo *bi __asm("a0"),
                         struct ModeInfo *mi __asm("a1"),
                         BOOL border __asm("d0"))
 {
     (void)bi; (void)border;
-    if (mi) {
-        g_amirfb_active_width  = mi->Width;
-        g_amirfb_active_height = mi->Height;
+    if (mi && mi->Width > 0 && mi->Width <= AMIRFB_MAX_WIDTH &&
+        mi->Height > 0 && mi->Height <= AMIRFB_MAX_HEIGHT) {
+        g_amirfb_active_geometry = AMIRFB_PACK_GEOMETRY(mi->Width, mi->Height);
     }
 }
 
@@ -425,8 +434,7 @@ static UWORD AmirfbCalculateBytesPerRow(struct BoardInfo *bi __asm("a0"),
     if (g_amirfb_rtg_version >= AMIRFB_RTG_VERSION_CBPR_HAS_MODEINFO &&
         mi && mi->Width > 0 && mi->Width <= AMIRFB_MAX_WIDTH &&
         mi->Height > 0 && mi->Height <= AMIRFB_MAX_HEIGHT) {
-        g_amirfb_active_width  = mi->Width;
-        g_amirfb_active_height = mi->Height;
+        g_amirfb_active_geometry = AMIRFB_PACK_GEOMETRY(mi->Width, mi->Height);
     }
     return (UWORD)(width * AMIRFB_BYTESPERPIXEL);
 }
@@ -708,11 +716,45 @@ static void amirfb_capture_active_geometry(struct BoardInfo *bi, struct RenderIn
     width = (UWORD)(ri->BytesPerRow / AMIRFB_BYTESPERPIXEL);
     for (i = 0; i < AMIRFB_NUM_MODES; i++) {
         if (g_modes[i].width == width) {
-            g_amirfb_active_width  = g_modes[i].width;
-            g_amirfb_active_height = g_modes[i].height;
+            g_amirfb_active_geometry =
+                AMIRFB_PACK_GEOMETRY(g_modes[i].width, g_modes[i].height);
             return;
         }
     }
+}
+
+/* Clamps a rect to the currently-active screen bounds, in place --
+ * returns FALSE if nothing of it survives (fully off-screen or already
+ * empty), TRUE otherwise. Every dirty_rec pushed to the RFB server MUST
+ * go through this: found live (2026-07-27, issue #28) that FillRect/
+ * BlitRect used to push P96's raw WORD coordinates straight into a
+ * dirty_rec's uint16_t fields completely unclamped, on the documented
+ * (but apparently not always true) assumption that P96 core always
+ * delivers already-clipped coordinates for those two vectors specifically
+ * -- a negative x/y (plausible near screen edges during ordinary window
+ * dragging/scrolling, nothing to do with a mode switch) wraps to a huge
+ * uint16_t value on that cast, producing a dirty_rec describing a bogus
+ * rect that overflows the RFB server's fixed-size Hextile strip buffer
+ * when later re-encoded -- confirmed live as a client-reported stream
+ * desync ("unknown message type"), the same class of symptom as the
+ * separate Hextile-buffer-worst-case bug (see rfb_server.c's
+ * AMIRFB_HEXTILE_TILE_WORST_CASE). Clamping here costs nothing when the
+ * input already was in-bounds (a no-op), so there's no reason for any
+ * dirty_rec producer to skip it, whatever P96 core is assumed to
+ * guarantee elsewhere. */
+static BOOL amirfb_clamp_to_screen(WORD *x, WORD *y, WORD *w, WORD *h)
+{
+    ULONG geom = g_amirfb_active_geometry;
+    UWORD active_w = AMIRFB_GEOMETRY_WIDTH(geom);
+    UWORD active_h = AMIRFB_GEOMETRY_HEIGHT(geom);
+
+    if (*x < 0) { *w += *x; *x = 0; }
+    if (*y < 0) { *h += *y; *y = 0; }
+    if (*w <= 0 || *h <= 0 || *x >= active_w || *y >= active_h)
+        return FALSE;
+    if (*x + *w > active_w) *w = (WORD)(active_w - *x);
+    if (*y + *h > active_h) *h = (WORD)(active_h - *y);
+    return TRUE;
 }
 
 static void AmirfbFillRect(struct BoardInfo *bi __asm("a0"),
@@ -725,7 +767,7 @@ static void AmirfbFillRect(struct BoardInfo *bi __asm("a0"),
     bi->FillRectDefault(bi, ri, x, y, w, h, color, mask, format);
     amirfb_capture_active_geometry(bi, ri);
 
-    if (ri->Memory == (APTR)bi->MemoryBase) {
+    if (ri->Memory == (APTR)bi->MemoryBase && amirfb_clamp_to_screen(&x, &y, &w, &h)) {
         dirty_rec rec;
         memset(&rec, 0, sizeof(rec));
         rec.op    = DIRTY_OP_FILLRECT;
@@ -738,8 +780,7 @@ static void AmirfbFillRect(struct BoardInfo *bi __asm("a0"),
     }
 }
 
-/* Register args per boardinfo.h and confirmed against ~/src/p96-experiment's
- * own reference driver docs (d0,d1=srcx,srcy; d2,d3=dstx,dsty; d4,d5=w,h;
+/* Register args per boardinfo.h (d0,d1=srcx,srcy; d2,d3=dstx,dsty; d4,d5=w,h;
  * d6=mask) -- BlitRect operates on a single RenderInfo (source and dest
  * within the same surface), exactly RFB CopyRect's own "copy from
  * elsewhere in the same framebuffer" shape. */
@@ -754,28 +795,77 @@ static void AmirfbBlitRect(struct BoardInfo *bi __asm("a0"),
     amirfb_capture_active_geometry(bi, ri);
 
     if (ri->Memory == (APTR)bi->MemoryBase) {
-        dirty_rec rec;
-        memset(&rec, 0, sizeof(rec));
-        rec.op    = DIRTY_OP_COPYRECT;
-        rec.x     = (uint16_t)dstx;
-        rec.y     = (uint16_t)dsty;
-        rec.w     = (uint16_t)w;
-        rec.h     = (uint16_t)h;
-        rec.src_x = (uint16_t)srcx;
-        rec.src_y = (uint16_t)srcy;
-        AmirfbServerPushDirty(&rec);
+        /* Clamp the destination rect against the screen (same rationale
+         * as amirfb_clamp_to_screen's own comment), then carry whatever
+         * got trimmed off dstx/dsty's left/top edges over to srcx/srcy
+         * too -- a rigid 1:1 copy, so if the destination's origin moved
+         * right/down by N to land on-screen, the source's origin must
+         * move by the same N to stay aligned with it. */
+        WORD orig_dstx = dstx, orig_dsty = dsty;
+
+        if (amirfb_clamp_to_screen(&dstx, &dsty, &w, &h)) {
+            dirty_rec rec;
+            ULONG geom = g_amirfb_active_geometry;
+            UWORD active_w = AMIRFB_GEOMETRY_WIDTH(geom);
+            UWORD active_h = AMIRFB_GEOMETRY_HEIGHT(geom);
+            BOOL src_ok;
+
+            srcx = (WORD)(srcx + (dstx - orig_dstx));
+            srcy = (WORD)(srcy + (dsty - orig_dsty));
+            /* Unlike the destination, the source can't be trimmed and
+             * stay a valid 1:1 copy -- if it doesn't fit, this specific
+             * optimisation (re-encode via CopyRect, referencing pixels
+             * already at src rather than reading them) isn't safe to use
+             * at all (found in an independent review, issue #28: P96
+             * delivers unclipped coordinates to this vector, same as the
+             * destination fix above -- a negative or out-of-range srcx/
+             * srcy wraps to a huge uint16_t on the cast below). Fall back
+             * to DIRTY_OP_GENERIC for the (already-clamped, valid)
+             * destination rect instead -- the consumer re-encodes it
+             * straight from the shadow buffer with no dependency on src
+             * at all, exactly the same fallback already used when a
+             * client doesn't support CopyRect. */
+            src_ok = srcx >= 0 && srcy >= 0 &&
+                     (UWORD)srcx + w <= active_w && (UWORD)srcy + h <= active_h;
+
+            memset(&rec, 0, sizeof(rec));
+            rec.op    = src_ok ? DIRTY_OP_COPYRECT : DIRTY_OP_GENERIC;
+            rec.x     = (uint16_t)dstx;
+            rec.y     = (uint16_t)dsty;
+            rec.w     = (uint16_t)w;
+            rec.h     = (uint16_t)h;
+            rec.src_x = src_ok ? (uint16_t)srcx : 0;
+            rec.src_y = src_ok ? (uint16_t)srcy : 0;
+            AmirfbServerPushDirty(&rec);
+        }
     }
 }
 
+/* Clamps a rect to the currently-active screen bounds, in place --
+ * returns FALSE if nothing of it survives (fully off-screen or already
+ * empty), TRUE otherwise. Every dirty_rec pushed to the RFB server MUST
+ * go through this: found live (2026-07-27, issue #28) that FillRect/
+ * BlitRect used to push P96's raw WORD coordinates straight into a
+ * dirty_rec's uint16_t fields completely unclamped, on the documented
+ * (but apparently not always true) assumption that P96 core always
+ * delivers already-clipped coordinates for those two vectors specifically
+ * -- a negative x/y (plausible near screen edges during ordinary window
+ * dragging/scrolling, nothing to do with a mode switch) wraps to a huge
+ * uint16_t value on that cast, producing a dirty_rec describing a bogus
+ * rect that overflows the RFB server's fixed-size Hextile strip buffer
+ * when later re-encoded -- confirmed live as a client-reported stream
+ * desync ("unknown message type"), the same class of symptom as the
+ * separate Hextile-buffer-worst-case bug (see rfb_server.c's
+ * AMIRFB_HEXTILE_TILE_WORST_CASE). Clamping here costs nothing when the
+ * input already was in-bounds (a no-op), so there's no reason for any
+ * dirty_rec producer to skip it, whatever P96 core is assumed to
+ * guarantee elsewhere. */
 /* Shared by the render vectors below that have no compact synthesis
  * target (InvertRect/BlitTemplate/BlitPattern carry an exact rect but no
  * single colour/source to encode from; DrawLine doesn't even carry a
  * rect, see AmirfbDrawLine) -- pushes a plain DIRTY_OP_GENERIC record, so
  * the RFB server knows to re-encode that area from the shadow buffer
- * rather than leaving it stale. Clamps to the visible screen: unlike
- * FillRect/BlitRect (whose coordinates come straight from P96 core,
- * already clipped to the bitmap), DrawLine's bounding box here is our
- * own approximation and could stray outside it. */
+ * rather than leaving it stale. */
 static void amirfb_push_generic_dirty(struct BoardInfo *bi, struct RenderInfo *ri,
                                       WORD x, WORD y, WORD w, WORD h)
 {
@@ -786,12 +876,8 @@ static void amirfb_push_generic_dirty(struct BoardInfo *bi, struct RenderInfo *r
     if (ri->Memory != (APTR)bi->MemoryBase)
         return;
 
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
-    if (w <= 0 || h <= 0 || x >= g_amirfb_active_width || y >= g_amirfb_active_height)
+    if (!amirfb_clamp_to_screen(&x, &y, &w, &h))
         return;
-    if (x + w > g_amirfb_active_width)  w = g_amirfb_active_width - x;
-    if (y + h > g_amirfb_active_height) h = g_amirfb_active_height - y;
 
     memset(&rec, 0, sizeof(rec));
     rec.op = DIRTY_OP_GENERIC;
@@ -932,9 +1018,24 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
             (LONG)g_amirfb_rtg_version);
 
     bi->BoardName             = (char *)LibName;
-    /* Unregistered with iComp; BT_Prototype7 is the SDK's designated
-     * placeholder for a driver without an assigned permanent BTYPE. */
-    bi->BoardType             = BT_Prototype7;
+    /* Masquerading as BT_uaegfx, not BT_Prototype7 (the SDK's own
+     * placeholder for "no assigned BTYPE yet") -- deliberate, not a
+     * throwaway test artifact. Confirmed live (issue #28): a card
+     * registered under an unrecognised BoardType can never get a
+     * Devs:Picasso96Settings file attached to it (AttachSettings/
+     * Picasso96Mode both gate on a hardcoded BoardType-name whitelist),
+     * and without a settings-attached mode the entire mode-timing/
+     * display-activation vector group (SetGC/SetPanning/ResolvePixelClock/
+     * GetPixelClock/SetClock) never fires at all -- confirmed dead under
+     * BT_Prototype7 on both the free P96 40.x baseline and a real iComp
+     * P96 3.6.2 install. BT_uaegfx is on that whitelist and is the
+     * masquerade Emu68's VideoCore.card itself uses (precedent, not
+     * guesswork). Issue #43 tracks requesting a real, permanently
+     * assigned BTYPE from iComp for the commercial v3.x line -- but even
+     * once that lands, the free/frozen v2.x baseline (rtg.library ~40.x,
+     * no path to a future update) will likely still need this masquerade
+     * indefinitely, so don't assume getting #43 makes this line go away. */
+    bi->BoardType             = BT_uaegfx;
     bi->PaletteChipType       = PCT_Unknown;
     bi->GraphicsControllerType = GCT_Unknown;
     bi->BitsPerCannon         = 8;
