@@ -182,6 +182,16 @@ struct amirfb_mode {
     char p96id_suffix;
 };
 
+/* Single source of truth for a mode's PixelClock -- used both at
+ * registration time (AmirfbRegisterOneResolution, below) and by the live
+ * AmirfbResolvePixelClock/AmirfbGetPixelClock vectors. These used to
+ * disagree (issue #51): registration computed this correctly per-mode,
+ * but the live vectors stamped the same hardcoded 800x600-era constant
+ * into every mode regardless -- harmless only because those vectors
+ * were dead until #28's masquerade+settings-attachment fix made the
+ * whole timing-vector group actually fire. */
+#define AMIRFB_MODE_PIXELCLOCK(w, h) ((ULONG)(w) * (ULONG)(h) * 60)
+
 /* Adding/enlarging a mode? AMIRFB_MAX_WIDTH/HEIGHT (amirfb_card.h) must
  * be updated to match the new largest entry -- they're compile-time
  * constants for InitCard's capability ceiling and the RFB server's
@@ -227,7 +237,7 @@ static BOOL AmirfbRegisterOneResolution(struct BoardInfo *bi, const struct amirf
     mi->VerSyncSize  = 2;
     mi->pll1.Clock       = 98;
     mi->pll2.ClockDivide = 14;
-    mi->PixelClock   = (ULONG)mode->width * mode->height * 60;
+    mi->PixelClock   = AMIRFB_MODE_PIXELCLOCK(mode->width, mode->height);
 
     res->P96ID[0] = 'A'; res->P96ID[1] = 'R'; res->P96ID[2] = 'F';
     res->P96ID[3] = 'B'; res->P96ID[4] = '-'; res->P96ID[5] = mode->p96id_suffix;
@@ -466,8 +476,16 @@ static BOOL AmirfbSetDisplay(struct BoardInfo *bi __asm("a0"),
     return TRUE;
 }
 
-/* One nominal pixel clock for the one mode we offer; no real PLL to
- * search, so always resolve to it. */
+/* Fallback only -- used when mi is NULL (no mode to derive a real value
+ * from). AmirfbRegisterOneResolution's own PixelClock formula
+ * (width*height*60) is the real, per-mode source of truth; this used to
+ * ALSO be what ResolvePixelClock/GetPixelClock stamped into every mode's
+ * ModeInfo regardless of its actual width/height (issue #51) -- stale
+ * from before #29 added the second and third modes, and harmless only
+ * because these vectors were themselves dead until #28's masquerade+
+ * settings-attachment fix made the whole timing-vector group actually
+ * fire live: every mode but 800x600 was getting the wrong pixel clock
+ * reported the moment these vectors started running for real. */
 #define AMIRFB_NOMINAL_PIXELCLOCK 36000000UL  /* ~800x600@60 class */
 
 static LONG AmirfbResolvePixelClock(struct BoardInfo *bi __asm("a0"),
@@ -479,7 +497,7 @@ static LONG AmirfbResolvePixelClock(struct BoardInfo *bi __asm("a0"),
     if (mi) {
         mi->pll1.Clock       = 0;
         mi->pll2.ClockDivide = 0;
-        mi->PixelClock       = AMIRFB_NOMINAL_PIXELCLOCK;
+        mi->PixelClock       = AMIRFB_MODE_PIXELCLOCK(mi->Width, mi->Height);
     }
     return 0;
 }
@@ -489,8 +507,10 @@ static ULONG AmirfbGetPixelClock(struct BoardInfo *bi __asm("a0"),
                                  ULONG index __asm("d0"),
                                  RGBFTYPE format __asm("d7"))
 {
-    (void)bi; (void)mi; (void)format;
-    return (index == 0) ? AMIRFB_NOMINAL_PIXELCLOCK : 0;
+    (void)bi; (void)format;
+    if (index != 0)
+        return 0;
+    return mi ? AMIRFB_MODE_PIXELCLOCK(mi->Width, mi->Height) : AMIRFB_NOMINAL_PIXELCLOCK;
 }
 
 /* No real PLL to load -- ResolvePixelClock already recorded the (fixed)
@@ -1069,6 +1089,18 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
     bi->MaxHorResolution[HICOLOR] = AMIRFB_MAX_WIDTH;
     bi->MaxVerResolution[HICOLOR] = AMIRFB_MAX_HEIGHT;
     bi->PixelClockCount[HICOLOR]  = 1;
+
+    /* Left unset, these default to 4096x4096 (p96-driver-development
+     * skill, "Memory fields easy to under-specify") -- confirmed live
+     * (issue #45/#48): Picasso96Mode's "create all the modes" toolbar
+     * button generates modes up to whatever this ceiling allows, and an
+     * unbounded 4096x4096 produced a Picasso96Settings file so large it
+     * correlated with serious guest boot/responsiveness problems. Bound
+     * to what g_modes/AMIRFB_MAX_WIDTH/HEIGHT can actually hold, same
+     * ceiling as MaxHorResolution/MaxVerResolution just above, so
+     * tooling can't generate a mode we don't actually support. */
+    bi->MaxBMWidth  = AMIRFB_MAX_WIDTH;
+    bi->MaxBMHeight = AMIRFB_MAX_HEIGHT;
 
     bi->MaxMemorySize = bi->MemorySize;
     bi->MaxChunkSize  = bi->MemorySize;   /* one contiguous arena, Phase 1 */

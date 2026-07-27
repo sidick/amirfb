@@ -2,3 +2,4 @@ build/
 *.o
 *.uaem
 .DS_Store
+__pycache__/

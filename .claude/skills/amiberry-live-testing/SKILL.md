@@ -76,6 +76,32 @@ enough to guarantee the card is re-read from disk. `warpboot=true` is
 set in the config, so boot completes in seconds; wait for the
 `listening on port 5900` serial line rather than sleeping a fixed time.
 
+**If a single amiberry process has been through many resets across a
+long session, `reset_emulation` can become extremely slow or hang
+outright (confirmed live, 2026-07-27: 20+ minute waits, sometimes never
+completing, after ~22 hours and dozens of resets on one process) --
+this is a real amiberry/host issue, not the guest or the driver being
+tested, and it is NOT the same thing as the guest being slow (task #48
+covers a separate, guest-side slowness). Symptom: the process sits in
+`Ss` (sleeping, not computing) via `ps -o pid,pcpu,stat -p <pid>`, and
+its actual current log file (`list_logs`/`get_log_content` -- **make
+sure you're reading the log matching the CURRENT pid's start time, not
+a stale one from an earlier launch**; `ps -o etime` gives the process
+age to match against) shows no new lines for a long stretch despite a
+reset having been triggered. Likely tied to the log file itself
+growing very large (11.8MB observed) from accumulating output across
+every reset in one continuously-running process, though not fully
+root-caused.
+
+**The fix: kill the process and do a genuinely fresh launch
+(`launch_and_wait_for_ipc`), not another in-process `reset_emulation`.**
+Confirmed live: a fresh process reached `listening on port 5900` in 4
+seconds, versus the same build hanging indefinitely on the old,
+long-lived process. If you've been iterating on live-test rounds for a
+while (several resets already done) and a boot is taking much longer
+than a handful of seconds, don't keep waiting on more resets of the
+same process -- kill it and relaunch fresh instead.
+
 ## 3. Verify over RFB — the host display is NOT the test
 
 amiberry's bsdsocket emulation maps guest sockets onto host sockets, so

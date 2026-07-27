@@ -407,6 +407,47 @@ def menu_shots(out_prefix, waypoints, host=DEFAULT_HOST, port=DEFAULT_PORT):
     s.close()
 
 
+XK_BackSpace = 0xFF08
+XK_Tab = 0xFF09
+XK_Return = 0xFF0D
+XK_Escape = 0xFF1B
+XK_Delete = 0xFFFF
+
+NAMED_KEYS = {
+    "return": XK_Return, "enter": XK_Return,
+    "tab": XK_Tab, "backspace": XK_BackSpace,
+    "escape": XK_Escape, "esc": XK_Escape,
+    "delete": XK_Delete, "del": XK_Delete,
+}
+
+
+def type_text(text, host=DEFAULT_HOST, port=DEFAULT_PORT, delay=0.02):
+    """Send each character of `text` as a KeyEvent down+up. Printable
+    keysyms <= 0xFF map 1:1 to Latin-1/ASCII (see on_key/MapANSI() in
+    src/amiga/rfb_server.c), so plain ASCII text needs no translation."""
+    s, width, height, name = connect(host, port)
+    sess_send_key = lambda keysym, down: s.sendall(struct.pack(">BBxxI", 4, 1 if down else 0, keysym))
+    for ch in text:
+        keysym = ord(ch)
+        sess_send_key(keysym, True)
+        time.sleep(delay)
+        sess_send_key(keysym, False)
+        time.sleep(delay)
+    s.close()
+
+
+def send_key_named(name, host=DEFAULT_HOST, port=DEFAULT_PORT):
+    keysym = NAMED_KEYS.get(name.lower())
+    if keysym is None:
+        raise SystemExit(f"unknown key name: {name!r} (known: {sorted(NAMED_KEYS)})")
+    s, width, height, sname = connect(host, port)
+    s.sendall(struct.pack(">BBxxI", 4, 1, keysym))
+    time.sleep(0.05)
+    s.sendall(struct.pack(">BBxxI", 4, 0, keysym))
+    time.sleep(0.05)
+    s.close()
+
+
 def _parse_host_port(arg):
     if ":" in arg:
         host, port = arg.split(":", 1)
@@ -446,5 +487,9 @@ if __name__ == "__main__":
         prefix = rest[0]
         pts = [int(v) for v in rest[1:]]
         menu_shots(prefix, list(zip(pts[0::2], pts[1::2])))
+    elif cmd == "type":
+        type_text(rest[0])
+    elif cmd == "key":
+        send_key_named(rest[0])
     else:
         raise SystemExit(__doc__)
