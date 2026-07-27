@@ -76,31 +76,49 @@ enough to guarantee the card is re-read from disk. `warpboot=true` is
 set in the config, so boot completes in seconds; wait for the
 `listening on port 5900` serial line rather than sleeping a fixed time.
 
-**If a single amiberry process has been through many resets across a
-long session, `reset_emulation` can become extremely slow or hang
-outright (confirmed live, 2026-07-27: 20+ minute waits, sometimes never
-completing, after ~22 hours and dozens of resets on one process) --
-this is a real amiberry/host issue, not the guest or the driver being
-tested, and it is NOT the same thing as the guest being slow (task #48
-covers a separate, guest-side slowness). Symptom: the process sits in
-`Ss` (sleeping, not computing) via `ps -o pid,pcpu,stat -p <pid>`, and
-its actual current log file (`list_logs`/`get_log_content` -- **make
-sure you're reading the log matching the CURRENT pid's start time, not
-a stale one from an earlier launch**; `ps -o etime` gives the process
-age to match against) shows no new lines for a long stretch despite a
-reset having been triggered. Likely tied to the log file itself
-growing very large (11.8MB observed) from accumulating output across
-every reset in one continuously-running process, though not fully
-root-caused.
+**If a single amiberry process has been through repeated *hard*
+resets, `reset_emulation` can become extremely slow or hang outright**
+(both confirmed occurrences were hard resets specifically, per this
+section's own advice above -- soft-reset degradation not tested, likely
+moot since a card change always needs a hard reset anyway). Confirmed
+live twice, at very different scales: 2026-07-27, ~22 hours and dozens
+of resets on a v3 process (20+ minute waits, sometimes never
+completing); same day, only 4-5 resets within about an hour on a v2
+process (single-digit-second boots degrading to 9+ minutes, still
+climbing when killed). **Don't assume a "few resets" is safe** -- the
+threshold isn't reliably many-hours/dozens-of-resets, it can trigger
+much sooner depending on the config/guest. This is a real amiberry/host
+issue, not the guest or the driver being tested -- confirmed by swapping
+only the process (kill + fresh launch, no other change) and watching
+the same build/disk-state go from 9+ minutes back to single-digit
+seconds. (An earlier version of this note pointed at task #48 as a
+"separate, guest-side slowness" -- that turned out to likely be this
+same phenomenon all along, see #48/#55's history; don't assume a
+guest-side explanation for slow boots without ruling this out first.)
+Symptom: the process sits in `Ss` (sleeping, not computing) via
+`ps -o pid,pcpu,stat -p <pid>`, and its actual current log file
+(`list_logs`/`get_log_content` -- **make sure you're reading the log
+matching the CURRENT pid's start time, not a stale one from an earlier
+launch**; `ps -o etime` gives the process age to match against) shows
+no new lines for a long stretch despite a reset having been triggered.
+Likely tied to the log file itself growing large from accumulating
+output across every reset in one continuously-running process, though
+not fully root-caused, and evidently not requiring the file to get
+anywhere near as large as originally observed (11.8MB) to start
+mattering.
 
 **The fix: kill the process and do a genuinely fresh launch
 (`launch_and_wait_for_ipc`), not another in-process `reset_emulation`.**
-Confirmed live: a fresh process reached `listening on port 5900` in 4
-seconds, versus the same build hanging indefinitely on the old,
-long-lived process. If you've been iterating on live-test rounds for a
-while (several resets already done) and a boot is taking much longer
-than a handful of seconds, don't keep waiting on more resets of the
-same process -- kill it and relaunch fresh instead.
+Confirmed live, repeatedly: a fresh process reaches `listening on port
+5900` in single-digit seconds, versus the same exact build/disk-state
+taking minutes-to-indefinite on an already-reset process. **When
+comparing boot times or timing anything reset-sensitive (e.g. testing
+whether some on-disk change affects boot speed), use a fresh launch for
+every trial, not a reset** -- reusing one process across multiple
+timed trials silently confounds the comparison with this degradation,
+regardless of how few resets you think you've done. If a boot is taking
+much longer than a handful of seconds, don't keep waiting on more
+resets of the same process -- kill it and relaunch fresh instead.
 
 ## 3. Verify over RFB — the host display is NOT the test
 
