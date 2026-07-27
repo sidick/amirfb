@@ -476,6 +476,13 @@ static void amirfb_send_full_frame(struct conn *c)
  *      out-of-band, asynchronous event) and clears any pending-request
  *      bookkeeping it just satisfied.
  *
+ * Step 3's unsolicited send is a deliberate, reviewed deviation from RFC
+ * 6143 §7.5 ("no unsolicited FramebufferUpdate" absent EnableContinuous-
+ * Updates, which this server doesn't implement) -- see docs/proposal.md's
+ * "Protocol scope" section and issue #50 for the full review and the
+ * fully-compliant alternative (deferring until the next pending request)
+ * that was considered and deliberately not adopted.
+ *
  * Returns -1 if the client cannot be told (didn't advertise DesktopSize/
  * ExtendedDesktopSize) or the announcement's write failed -- either way
  * the caller must close the connection ("reconnect-after-mode-change",
