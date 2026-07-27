@@ -1099,8 +1099,23 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
      * no path to a future update) will likely still need this masquerade
      * indefinitely, so don't assume getting #43 makes this line go away. */
     bi->BoardType             = BT_uaegfx;
-    bi->PaletteChipType       = PCT_Unknown;
-    bi->GraphicsControllerType = GCT_Unknown;
+    /* PCT_S3ViRGE/GCT_S3ViRGE, not *_Unknown -- matching Emu68's
+     * VideoCore.card, which pairs its own BT_uaegfx masquerade with these
+     * same two fields (issue #47). uaegfx is a fully virtual board with no
+     * real RAMDAC/chip of its own, so there's no more "authentic" choice
+     * here than Emu68's; this just avoids being an unexamined
+     * inconsistency (a board otherwise claiming to be uaegfx-compatible
+     * reporting no chip/DAC at all) and matches what P96CheckBoards shows
+     * for a real board. Reviewed against a disassembly-verified account
+     * of rtg.library 43.760's BoardType-reading call sites
+     * (p96-driver-development skill, boardinfo-fields.md): none of the
+     * seven sites read PaletteChipType/GraphicsControllerType, only
+     * BoardType itself (settings-association logic, plus two BT_Altais/
+     * BT_CVisionPPC-specific workaround branches) -- no evidence either
+     * field gates anything for us. This change is cosmetic/precedent-
+     * matching, not fixing a discovered functional gap. */
+    bi->PaletteChipType       = PCT_S3ViRGE;
+    bi->GraphicsControllerType = GCT_S3ViRGE;
     bi->BitsPerCannon         = 8;
     bi->Flags                 = 0;   /* no hardware sprite/interrupt/blitter */
     /* MoniSwitch left at 0 reads as "not set" per P96CheckBoards, and
