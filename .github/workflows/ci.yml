@@ -1,0 +1,30 @@
+name: CI
+
+# ci: calls sidick/amiga-workflows' build-test.yml, which implements the
+# five-verb contract (see that repo's README.md, the document of record).
+# amirfb is the first amiga-workflows consumer with no prior CI at all
+# (confirmed in amiga-dev's docs/phase0-decisions.md) - this is a fresh
+# setup, not a conversion.
+#
+# run-build / run-test-host: on (build -> `make build` -> card; test-host
+# -> `make test-host` -> the host unit + loopback interop tests).
+#
+# run-test-target: off. Not "not implemented yet" in the usual sense - this
+# driver is all networking, and Copperline has no network support (see
+# CLAUDE.md's "Emulator testing is amiberry only"). The plan is to move to
+# Copperline 0.14 for on-target testing once its non-NAT networking has
+# been validated (in progress); flip this on once that's confirmed, not
+# before.
+#
+# run-lint: off. No static/style checks defined for this project yet.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  ci:
+    uses: sidick/amiga-workflows/.github/workflows/build-test.yml@v1
+    with:
+      run-test-target: false
+      run-lint: false

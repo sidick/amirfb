@@ -32,17 +32,34 @@ LIBLDFLAGS := -noixemul -mcpu=68020 -nostartfiles -nostdlib
 
 DOCKER      ?= docker
 DOCKER_USER := --user "$(shell id -u):$(shell id -g)"
-AMIGA_GCC_IMAGE ?= stefanreinauer/amiga-gcc:latest
+AMIGA_GCC_IMAGE ?= ghcr.io/sidick/amiga-dev:1
 
-.PHONY: all test test-emulator card card-docker test-lha version-header clean
+.PHONY: all test test-emulator card card-docker test-lha version-header clean build test-host test-target lint
 
 all: test
 
-$(BUILD):
-	mkdir -p $(BUILD)
+# --- Verb contract (sidick/amiga-workflows' build-test.yml) ---------------
+# ci.yml calls these names; the named targets below (test/card/...) stay as
+# the documented local entry points. test-target/lint have no CI job at all
+# right now (see ci.yml's run-test-target/run-lint: false), so no verb
+# targets are defined for them yet - add them here once there's something
+# real to call.
+build: card
+test-host: test
+
+# A marker file, not $(BUILD) itself: BUILD's value is literally the string
+# "build", so a target named $(BUILD) would collide with the verb-contract
+# `build:` target above (Make merges prerequisites across every rule
+# sharing one target name) - every `| $(BUILD)/.dir` order-only
+# prerequisite below would silently gain build's own `card` prerequisite,
+# breaking e.g. `make test` on a host with no cross-compiler. Same bug
+# caught for real in sana2loop/amiauth (Phases 3/4) - fixed proactively
+# here instead.
+$(BUILD)/.dir:
+	@mkdir -p $(BUILD)/.dir
 
 # --- Host unit tests + loopback interop test: no emulator, no Docker ---
-test: | $(BUILD)
+test: | $(BUILD)/.dir
 	$(CC) $(CFLAGS) $(RFB_SRCS) tests/host/test_rfb.c -o $(BUILD)/test_rfb
 	$(CC) $(CFLAGS) $(RFB_SRCS) tests/host/test_session.c -o $(BUILD)/test_session
 	$(CC) $(CFLAGS) $(RFB_SRCS) tests/host/test_dirty_queue.c -o $(BUILD)/test_dirty_queue
@@ -67,7 +84,7 @@ test-emulator:
 # Regenerated unconditionally (no tracked input file -- the git commit can
 # change between builds without anything else changing), so this is a
 # .PHONY recipe rather than a real file-existence-checked prerequisite.
-version-header: | $(BUILD)
+version-header: | $(BUILD)/.dir
 	@if [ "$(RELEASE)" = "1" ]; then \
 		trace=""; \
 	else \
@@ -80,7 +97,7 @@ version-header: | $(BUILD)
 # --- m68k: build the real amirfb.card AUTOINIT library ---
 # Links in the portable RFB core + the server task: the server process
 # spawned from InitCard shares this same resident code/data segment.
-card: version-header | $(BUILD)
+card: version-header | $(BUILD)/.dir
 	$(M68K_CC) $(M68K_CFLAGS) -c src/card/amirfb_card.c -o $(BUILD)/amirfb_card.o
 	$(M68K_CC) $(M68K_CFLAGS) -c src/card/libstart.S -o $(BUILD)/libstart.o
 	$(M68K_CC) $(M68K_CFLAGS) -c src/amiga/rfb_server.c -o $(BUILD)/rfb_server.o
