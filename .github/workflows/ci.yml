@@ -9,12 +9,22 @@ name: CI
 # run-build / run-test-host: on (build -> `make build` -> card; test-host
 # -> `make test-host` -> the host unit + loopback interop tests).
 #
-# run-test-target: off. Not "not implemented yet" in the usual sense - this
-# driver is all networking, and Copperline has no network support (see
-# CLAUDE.md's "Emulator testing is amiberry only"). The plan is to move to
-# Copperline 0.14 for on-target testing once its non-NAT networking has
-# been validated (in progress); flip this on once that's confirmed, not
-# before.
+# run-test-target: off, permanently, for hosted CI. Not "not implemented
+# yet" in the usual sense - the real blocker was never networking, it's that
+# a licensed Workbench + Picasso96 HDF can't be committed to a public repo.
+# Copperline 0.14 does now ship a non-NAT `net = "bridge"` backend (its old
+# NAT-only backend was outbound-only, no use for amirfb's inbound RFB
+# connections) - but that only solves the networking half. The licensing
+# wall is unaffected: Copperline's own P96 tests hit the exact same wall
+# (tests/picasso2.rs there notes those HDFs are "local licensed... and are
+# never committed", even on Copperline's own committable-for-CI AROS ROM).
+# So Copperline joins amiberry as a second **local-only** on-target harness
+# (same asset-gated, skip-clean-without-the-env-var shape as
+# tests/emulator/), not a route to hosted CI - there's nothing here to flip
+# on. Simon runs it locally on macOS; Copperline's own CI gets a
+# deterministic host<->guest link via a Linux veth pair (see its ci.yml),
+# which doesn't exist on macOS, so the macOS-side virtual interface
+# equivalent is still being investigated.
 #
 # run-lint: off. No static/style checks defined for this project yet.
 on:
