@@ -1,0 +1,26 @@
+# Template for tests/copperline/copperline.local.toml (gitignored -- copy
+# this file to that name and fill in your own paths). See README.md in
+# this directory and CLAUDE.md's "Emulator testing" note for the full
+# workflow this config supports.
+#
+# Reuses the *same* Workbench install and guest hook already set up for
+# interactive amiberry testing (tests/emulator/guest/startup.script,
+# installed one-time via tests/emulator/guest/install-hook.script):
+# amirfb.card is auto-copied from Source:build/ on every boot, and
+# ENVARC:Sys/ScreenMode.prefs is provisioned so Workbench comes up on our
+# board. No Copperline-specific guest-side provisioning needed -- just
+# mount the same directories Copperline calls "filesys" instead of
+# amiberry's uaehf0 syntax, with the same volume names the existing hook
+# already expects ("Workbench" to boot from, "Source" for this checkout).
+
+rom = "/path/to/your/Kickstarts/A1200.47.115.rom"
+
+[[filesys]]
+path = "/path/to/your/Workbench-install-directory"
+volume = "Workbench"
+bootpri = 6
+
+[[filesys]]
+path = "/path/to/this/repo/checkout"
+volume = "Source"
+bootpri = -128

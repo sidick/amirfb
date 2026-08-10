@@ -68,11 +68,20 @@ Deliverables (from the proposal, unchanged in scope):
 
 ## 4. Test strategy
 
-**Emulator: amiberry only.** Copperline has no network support yet, and this
-project is nothing *but* networking, so the os-replacement-wip Copperline rig
-does not transfer. amiberry provides bsdsocket.library emulation (guest
-sockets map to host sockets), which is exactly the path the driver uses — a
-guest RFB listener is reachable from the host with zero network setup.
+**Scripted regression: Copperline 0.15+.** Before 0.15, Copperline had no
+network support at all, and this project is nothing *but* networking, so
+the os-replacement-wip Copperline rig didn't transfer and the harness below
+was amiberry-only. 0.15 added `--hostsocket-net host` (confirmed live
+against the sibling `amipilot` project's own Copperline harness,
+github.com/sidick/amipilot issue #55): the guest's bsdsocket.library
+delegates straight to a real host OS socket, so a guest RFB listener is
+reachable from the host with zero network setup — the same property
+amiberry's own bsdsocket.library emulation (guest sockets map to host
+sockets) provided, but from a deterministic, scriptable emulator instead.
+**Interactive development still uses amiberry** (the amiberry MCP tooling
+available in Claude sessions — launch, IPC, screenshots, memory inspection,
+log tailing) — Copperline has no equivalent interactive tooling in this
+project; it's used for the scripted regression harness only.
 
 Layers, cheapest first:
 
@@ -84,12 +93,12 @@ Layers, cheapest first:
    behind a socket shim, connect with a Python RFB client
    (`vncdotool`/hand-rolled), assert handshake/encoding behaviour against
    RFC 6143. Catches interop issues before m68k enters the picture.
-3. **amiberry integration** (`tests/emulator/`): boot an OS 3.x + free-P96 +
-   TCP-stack hard-file with `amirfb.card` installed, connect a host-side RFB
-   client, screenshot-compare. Interactive development uses the amiberry MCP
-   tooling available in Claude sessions (launch, IPC, screenshots, memory
-   inspection, log tailing); CI uses a scripted harness. The amiauth repo has
-   a docker-compose amiberry harness (`~/src/amiauth/tests/gui/`) to adapt.
+3. **Copperline integration** (`tests/copperline/`, `make test-target`): boot
+   an OS 3.x + free-P96 + TCP-stack Workbench install with `amirfb.card`
+   installed, connect a host-side RFB client over `--hostsocket-net host`,
+   screenshot-compare. Local-only (see `tests/copperline/README.md`'s "Why
+   local-only, not CI" — no committable base image, independent of which
+   emulator runs it), so CI still doesn't run this layer.
 4. **Client matrix** (Phase 4): noVNC, TigerVNC, RealVNC Viewer, macOS Screen
    Sharing; free P96 and iComp P96 as distinct configurations; real hardware
    last.

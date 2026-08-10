@@ -34,15 +34,16 @@ DOCKER      ?= docker
 DOCKER_USER := --user "$(shell id -u):$(shell id -g)"
 AMIGA_GCC_IMAGE ?= ghcr.io/sidick/amiga-dev:1
 
-.PHONY: all test test-emulator card card-docker test-lha version-header clean build test-host test-target lint
+.PHONY: all test card card-docker test-lha version-header clean build test-host test-target lint
 
 all: test
 
 # --- Verb contract (sidick/amiga-workflows' build-test.yml) ---------------
 # ci.yml calls these names; the named targets below (test/card/...) stay as
-# the documented local entry points. test-target/lint have no CI job at all
-# right now (see ci.yml's run-test-target/run-lint: false), so no verb
-# targets are defined for them yet - add them here once there's something
+# the documented local entry points. test-target has a real local target
+# now (below) but still has no CI job (see ci.yml's run-test-target: false
+# and tests/copperline/README.md's "Why local-only, not CI"). lint has
+# neither a target nor a CI job yet - add one here once there's something
 # real to call.
 build: card
 test-host: test
@@ -75,11 +76,12 @@ test: | $(BUILD)/.dir
 	$(BUILD)/test_hextile
 	python3 tests/host/loopback_test.py $(BUILD)/loopback_server
 
-# --- Local-only amiberry integration test (P1.4, issue #4) ---
-# Needs a developer-local amiberry install + .uae config (AMIRFB_TEST_CONFIG);
-# skips cleanly (exit 0) when unset. See tests/emulator/README.md.
-test-emulator:
-	python3 tests/emulator/run_emulator_test.py
+# --- Local-only Copperline integration test (P1.4, issue #4) ---
+# Needs a developer-local Copperline install + .toml config
+# (AMIRFB_COPPERLINE_CONFIG); skips cleanly (exit 0) when unset. See
+# tests/copperline/README.md.
+test-target:
+	python3 tests/copperline/run_copperline_test.py
 
 # Regenerated unconditionally (no tracked input file -- the git commit can
 # change between builds without anything else changing), so this is a

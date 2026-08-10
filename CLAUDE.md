@@ -56,10 +56,20 @@ don't relitigate) and `docs/implementation-plan.md` (phases, reused assets).
   full-screen-dirty flag. See proposal §Architecture/Execution model.
 - Prior art: Avnc (1999–2001) proved this architecture; study it before
   card work (issue #25). We differ: tile-hashing instead of mandatory MMU.
-- **Emulator testing is amiberry only** — Copperline has no network support,
-  and this driver is all networking. amiberry's bsdsocket emulation maps
-  guest sockets to host sockets, so the guest RFB listener is reachable from
-  the host directly. Interactive dev: the amiberry MCP tools.
+- **Scripted regression testing: Copperline 0.15+** (`make test-target`,
+  `tests/copperline/`), via its `--hostsocket-net host` support (confirmed
+  live against the sibling `amipilot` project's own
+  `tests/copperline/tcp-host-test.py`, github.com/sidick/amipilot issue
+  #55) — the guest's bsdsocket.library delegates straight to a real host
+  OS socket, so the guest RFB listener is reachable from the host with no
+  bridge/NAT/root setup, same as amiberry's own bsdsocket-emulation
+  mapping used to provide. Before 0.15, Copperline had no network support
+  at all and this driver (all networking) couldn't use it — that's why
+  the old harness (`tests/emulator/`, now superseded by
+  `tests/copperline/`) was amiberry-only.
+  **Interactive dev is still amiberry** — the amiberry MCP tools
+  (launch/IPC/screenshots/log tailing) have no Copperline equivalent in
+  this project.
 - **Guest hard drives are directory-backed and readable/writable directly
   from the host** — check the `.uae` config's `uaehf0=dir,rw,...` line for
   the host path (e.g. `/Users/simond/Documents/Amiberry/HardDrives/<name>`).

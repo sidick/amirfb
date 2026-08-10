@@ -3,3 +3,6 @@ build/
 *.uaem
 .DS_Store
 __pycache__/
+tests/copperline/copperline.local.toml
+nondistribution/*
+!nondistribution/README.md

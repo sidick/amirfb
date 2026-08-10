@@ -20,7 +20,8 @@ real or emulated.
 | `src/amiga/` | Server task, input injection, prefs (m68k only) |
 | `include/p96sdk/` | Official Picasso96 card SDK headers (CC-BY 4.0 — see NOTICE) |
 | `tests/host/` | Host unit tests (`make test`) |
-| `tests/emulator/` | amiberry integration harness (planned) |
+| `tests/copperline/` | Copperline integration harness (`make test-target`) |
+| `tests/emulator/` | Guest scripts shared by amiberry (interactive) and Copperline (`tests/copperline/`) testing |
 
 ## Building
 

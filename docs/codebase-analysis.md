@@ -43,7 +43,8 @@ by periodically re-hashing the framebuffer in 32×32 tiles
 | `src/amiga/` | The RFB server process: bsdsocket loop, update sending, input injection | m68k only |
 | `include/p96sdk/` | Official P96 card SDK headers, vendored verbatim (CC-BY 4.0, see NOTICE) | — |
 | `tests/host/` | Six unit-test binaries + a Python loopback interop test against a real socket | host |
-| `tests/emulator/` | Optional amiberry integration harness (skips cleanly if unconfigured) | host |
+| `tests/copperline/` | Optional Copperline integration harness (skips cleanly if unconfigured; supersedes the old amiberry-based one) | host |
+| `tests/emulator/` | Guest scripts shared by amiberry (interactive dev) and Copperline (`tests/copperline/`) testing | — |
 | `docs/` | Proposal (design authority), implementation plan, live-verified findings docs, BoardInfo ABI / RTG gotchas references, Avnc prior-art notes | — |
 
 ### The portable core (`src/rfb/`)

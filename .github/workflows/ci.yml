@@ -9,12 +9,17 @@ name: CI
 # run-build / run-test-host: on (build -> `make build` -> card; test-host
 # -> `make test-host` -> the host unit + loopback interop tests).
 #
-# run-test-target: off. Not "not implemented yet" in the usual sense - this
-# driver is all networking, and Copperline has no network support (see
-# CLAUDE.md's "Emulator testing is amiberry only"). The plan is to move to
-# Copperline 0.14 for on-target testing once its non-NAT networking has
-# been validated (in progress); flip this on once that's confirmed, not
-# before.
+# run-test-target: off. Not "not implemented yet" in the usual sense - a
+# real local harness exists now (`make test-target`, tests/copperline/,
+# Copperline 0.15's `--hostsocket-net host`; confirmed live against the
+# sibling amipilot project's own Copperline harness), but it still can't
+# run in hosted CI: it needs a developer-local OS/Kickstart HDF and P96
+# test config, neither of which can be committed to this repo for
+# licensing reasons (see tests/copperline/README.md's "Why local-only, not
+# CI"). That constraint is about the base image, not networking, so
+# there's no "once X is confirmed" trigger to flip this on - it stays off
+# until this repo has a committable (or otherwise CI-reachable) base
+# image.
 #
 # run-lint: off. No static/style checks defined for this project yet.
 on:
