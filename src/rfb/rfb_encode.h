@@ -56,16 +56,22 @@ size_t rfb_encode_rre_solid(uint8_t *out, uint16_t x, uint16_t y,
  * `mask` is the validity bitmask in its exact wire form: one bit per
  * pixel, most-significant-bit first within each row, each row padded
  * to a whole byte (ceil(w/8) bytes/row, ceil(w/8)*h bytes total) -- a
- * set bit paints `fg` (already in dst's wire pixel format) at that
- * pixel and marks it opaque; a clear bit is transparent. Passing the
- * mask already in wire form (rather than one byte per pixel) means it
- * doubles as the trailing payload with no repacking.
+ * set bit marks that pixel opaque (painted from `pixels`) and a clear
+ * bit transparent. Passing the mask already in wire form (rather than
+ * one byte per pixel) means it doubles as the trailing payload with no
+ * repacking.
+ *
+ * `pixels` is one value per pixel, row-major (w*h entries), already in
+ * dst's wire pixel format (see rfb_pixfmt_convert_pixel) -- a real
+ * Amiga pointer sprite is multi-colour, not a single foreground colour,
+ * so unlike rfb_encode_rre_solid's single `color` this takes a full
+ * per-pixel array. Transparent pixels' array entries are never read.
  *
  * Header + w*h*bytespp(dst) pixel data + ceil(w/8)*h mask bytes;
  * returns total bytes. Caller sizes `out` accordingly. */
 size_t rfb_encode_cursor(uint8_t *out, uint16_t hotspot_x, uint16_t hotspot_y,
                          uint16_t w, uint16_t h, const uint8_t *mask,
-                         uint32_t fg, const rfb_pixfmt *dst);
+                         const uint32_t *pixels, const rfb_pixfmt *dst);
 
 /* Hextile (RFC 6143 §7.7.4): the workhorse tiled encoding for arbitrary
  * dirty regions (issue #9) -- unlike the other encoders here, this reads

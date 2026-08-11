@@ -87,7 +87,7 @@ size_t rfb_encode_ext_desktop_size(uint8_t *out, uint16_t status,
 
 size_t rfb_encode_cursor(uint8_t *out, uint16_t hotspot_x, uint16_t hotspot_y,
                          uint16_t w, uint16_t h, const uint8_t *mask,
-                         uint32_t fg, const rfb_pixfmt *dst)
+                         const uint32_t *pixels, const rfb_pixfmt *dst)
 {
     size_t n = rfb_write_rect_header(out, hotspot_x, hotspot_y, w, h,
                                      RFB_ENC_PSEUDO_CURSOR);
@@ -100,7 +100,7 @@ size_t rfb_encode_cursor(uint8_t *out, uint16_t hotspot_x, uint16_t hotspot_y,
         const uint8_t *mask_row = mask + (size_t)row * mask_row_bytes;
         for (col = 0; col < w; col++) {
             int opaque = (mask_row[col / 8] >> (7 - (col % 8))) & 1;
-            rfb_pixfmt_pack_pixel(opaque ? fg : 0, dst, out + n);
+            rfb_pixfmt_pack_pixel(opaque ? pixels[(size_t)row * w + col] : 0, dst, out + n);
             n += bytespp;
         }
     }

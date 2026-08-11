@@ -193,8 +193,9 @@ static void test_cursor_encode(void)
      * other two transparent. Row bytes: 1 (ceil(2/8)), MSB = column 0. */
     {
         uint8_t mask[2] = { 0x80 /* 10...... */, 0x40 /* 01...... */ };
+        uint32_t pixels[4] = { 0xF800, 0xF800, 0xF800, 0xF800 };
         uint8_t out[RFB_RECT_HEADER_LEN + 2 * 2 * 2 + 2];
-        size_t n = rfb_encode_cursor(out, 3, 4, 2, 2, mask, 0xF800, &native);
+        size_t n = rfb_encode_cursor(out, 3, 4, 2, 2, mask, pixels, &native);
 
         CHECK(n == sizeof(out));
         CHECK(rfb_get_u16(out + 0) == 3 && rfb_get_u16(out + 2) == 4); /* hotspot x,y */
@@ -218,8 +219,10 @@ static void test_cursor_encode(void)
      * top 2 bits set (columns 8,9), bottom 6 bits unused/zero. */
     {
         uint8_t mask[2] = { 0xFF, 0xC0 };
+        uint32_t pixels[10] = { 0x1234, 0x1234, 0x1234, 0x1234, 0x1234,
+                                0x1234, 0x1234, 0x1234, 0x1234, 0x1234 };
         uint8_t out[RFB_RECT_HEADER_LEN + 10 * 1 * 2 + 2];
-        size_t n = rfb_encode_cursor(out, 0, 0, 10, 1, mask, 0x1234, &native);
+        size_t n = rfb_encode_cursor(out, 0, 0, 10, 1, mask, pixels, &native);
         int col;
 
         CHECK(n == sizeof(out));
@@ -232,8 +235,9 @@ static void test_cursor_encode(void)
     rfb_pixfmt_a8r8g8b8(&a8r8g8b8);
     {
         uint8_t mask[1] = { 0x80 };
+        uint32_t pixels[1] = { 0x00FF0000u };
         uint8_t out[RFB_RECT_HEADER_LEN + 1 * 1 * 4 + 1];
-        size_t n = rfb_encode_cursor(out, 0, 0, 1, 1, mask, 0x00FF0000u, &a8r8g8b8);
+        size_t n = rfb_encode_cursor(out, 0, 0, 1, 1, mask, pixels, &a8r8g8b8);
 
         CHECK(n == sizeof(out));
         CHECK(rfb_get_u32(out + RFB_RECT_HEADER_LEN) == 0x00FF0000u);

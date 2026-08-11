@@ -200,7 +200,8 @@ struct conn {
     int pending_request;      /* an unanswered FramebufferUpdateRequest exists */
     int pending_incremental;  /* ...and it was incremental (defer if nothing dirty) */
     int first_update_pending; /* next answer must be a full baseline frame */
-    int cursor_sent;          /* the one-shot Cursor pseudo-rect has gone out */
+    ULONG cursor_generation_sent; /* g_amirfb_cursor_generation last sent to
+                                    * this client (0 == never sent) */
     int cursor_supported;     /* client's SetEncodings included -239 */
     int hextile_supported;    /* client's SetEncodings included Hextile (5) */
     int rre_supported;        /* client's SetEncodings included RRE (2) */
@@ -252,52 +253,105 @@ static void on_encodings(void *ctx, const int32_t *encodings, size_t count)
     }
 }
 
-/* Stand-in cursor: we have no way to observe Intuition's actual pointer
- * image (see docs/proposal.md's LockBitMap discussion and issue #28 --
- * EnableSoftSprite is confirmed to never even be called on this board),
- * so rather than chase that, this is a single fixed 16x16 shape shown via
- * the Cursor pseudo-encoding (RFC 6143 SS7.7.2): the client renders it
- * locally at whatever position it's already tracking its own pointer
- * input from, which is a real, correct picture of "where the mouse is"
- * even though it never reflects Intuition's real cursor graphic (e.g. an
- * I-beam or busy pointer -- see issue #30, which tracks reading the
- * actual configured Amiga pointer instead of this placeholder). Sent
- * once per connection, not re-sent on change, since there's nothing to
- * observe a change *of* yet.
+/* issue #30: the real Amiga pointer's shape, polled from BoardInfo's
+ * Mouse* fields by amirfb_poll_cursor() (amirfb_card.c) and pushed here
+ * via AmirfbServerUpdateCursor() -- replaces the old #15 fixed-16x16-
+ * placeholder entirely (see rfb_server.h's own comment on why: the real
+ * cursor already composites into board memory via the core's own
+ * EnableSoftSprite/Default, so a synthetic overlay on top of that would
+ * just be a second, wrong-shaped cursor, not a fallback).
  *
- * Silhouette (not colour -- rfb_encode_cursor is single-colour, and the
- * real pointer is a 3-colour sprite) of the classic AmigaOS arrow: a
- * blocky head, a one-pixel notch where it meets the shaft, then a thin
- * diagonal tail. Derived from two independent photo references (a
- * converted-to-X11-cursor blog post, and a print the user linked),
- * both showing the same notch detail, then hand-smoothed onto a 16x16
- * grid since the source photos are lossy JPEGs, not exact sprite data.
- * Hotspot (0,0): the head's top-left corner is the actual click point. */
-#define AMIRFB_CURSOR_SIZE 16
-static const uint8_t g_cursor_mask[AMIRFB_CURSOR_SIZE * 2] = {
-    0xFE, 0x00, 0xFE, 0x00, 0xFE, 0x00, 0xFC, 0x00, 0xCC, 0x00, 0x18, 0x00,
-    0x0C, 0x00, 0x06, 0x00, 0x03, 0x00, 0x01, 0x80, 0x00, 0xC0, 0x00, 0x60,
-    0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-};
+ * g_amirfb_cursor_generation starts at 0 ("nothing captured yet", the
+ * only state where a connection sends no cursor at all rather than a
+ * placeholder) and increments on every genuinely different capture
+ * (issue #53-style Disable()/Enable() critical section around the
+ * whole read-modify-write, same rationale as AmirfbServerPushDirty:
+ * the producer -- a card hook -- runs "sometimes at interrupt time"). */
+static UWORD g_amirfb_cursor_width, g_amirfb_cursor_height;
+static WORD  g_amirfb_cursor_hotspot_x, g_amirfb_cursor_hotspot_y;
+static UBYTE g_amirfb_cursor_mask[AMIRFB_CURSOR_MASK_BYTES];
+static UWORD g_amirfb_cursor_pixels[AMIRFB_CURSOR_MAX_PIXELS];
+static ULONG g_amirfb_cursor_generation;
 
-/* Sends the one-shot cursor rect as its own complete, one-rect
- * FramebufferUpdate message -- RFC 6143 has no requirement that related
- * rects share a message, and keeping every physical rect self-contained
- * (issue #36) means callers never need to predict a total rect count
- * before any encoding happens. Colour is black in whatever format the
- * client negotiated -- always visible regardless of desktop colours. */
+void AmirfbServerUpdateCursor(UWORD width, UWORD height, WORD hotspot_x, WORD hotspot_y,
+                              const UBYTE *mask, const UWORD *pixels)
+{
+    size_t mask_bytes, pixel_count;
+
+    if (width == 0 || height == 0 ||
+        width > AMIRFB_CURSOR_MAX_WIDTH || height > AMIRFB_CURSOR_MAX_HEIGHT)
+        return;
+
+    mask_bytes  = (size_t)((width + 7) / 8) * height;
+    pixel_count = (size_t)width * height;
+
+    Disable();
+    g_amirfb_cursor_width      = width;
+    g_amirfb_cursor_height     = height;
+    g_amirfb_cursor_hotspot_x  = hotspot_x;
+    g_amirfb_cursor_hotspot_y  = hotspot_y;
+    CopyMem((CONST_APTR)mask, g_amirfb_cursor_mask, (ULONG)mask_bytes);
+    CopyMem((CONST_APTR)pixels, g_amirfb_cursor_pixels, (ULONG)(pixel_count * sizeof(UWORD)));
+    g_amirfb_cursor_generation++;
+    Enable();
+}
+
+/* Sends the current cursor shape as its own complete, one-rect
+ * FramebufferUpdate message (same self-contained-message rationale as
+ * amirfb_send_dirty_rec, issue #36) -- unsolicited, not gated on a
+ * pending FramebufferUpdateRequest, matching the already-reviewed
+ * precedent for unsolicited resize announcements (issue #50). Snapshots
+ * the shared state under Disable()/Enable() into locals first (matching
+ * the producer's own critical section width) so the actual encode/
+ * socket-write work -- unbounded in time -- never happens with
+ * interrupts disabled. Per-pixel native-R5G6B5 -> connection pixfmt
+ * conversion happens here (rfb_pixfmt_convert_pixel), not in the shared
+ * state itself, since that state has no connection to be format-specific
+ * for. */
 static void amirfb_send_cursor_rect(struct conn *c)
 {
+    /* static, not stack locals: this process's stack is NP_StackSize=8192
+     * (InitCard's CreateNewProcTags) and these four buffers alone total
+     * ~15.7KB (mask 192 + native_pixels 3072 + dst_pixels 6144 + buf
+     * ~6348) -- would overrun it outright as locals. Same rationale as
+     * every other buffer this size in this file (AMIRFB_HEXTILE_BUF_LEN's
+     * `buf`, the row-batch `batch_buf`s) and as amirfb_poll_cursor's own
+     * mask/pixels in amirfb_card.c (issue #30, confirmed live: the
+     * matching stack-local mistake there hung the whole server process). */
+    static UWORD width, height;
+    static WORD hotspot_x, hotspot_y;
+    static UBYTE mask[AMIRFB_CURSOR_MASK_BYTES];
+    static UWORD native_pixels[AMIRFB_CURSOR_MAX_PIXELS];
+    static uint32_t dst_pixels[AMIRFB_CURSOR_MAX_PIXELS];
+    static ULONG generation;
+    static uint8_t buf[RFB_RECT_HEADER_LEN + AMIRFB_CURSOR_MAX_PIXELS * 4 + AMIRFB_CURSOR_MASK_BYTES];
     uint8_t hdr[4];
-    uint8_t buf[RFB_RECT_HEADER_LEN + AMIRFB_CURSOR_SIZE * AMIRFB_CURSOR_SIZE * 4
-                + AMIRFB_CURSOR_SIZE * 2];
-    uint32_t black = rfb_pixfmt_convert_pixel(0x0000, &c->pixfmt);
-    size_t n = rfb_encode_cursor(buf, 0, 0, AMIRFB_CURSOR_SIZE, AMIRFB_CURSOR_SIZE,
-                                 g_cursor_mask, black, &c->pixfmt);
+    size_t pixel_count, i;
+    size_t n;
+
+    Disable();
+    width      = g_amirfb_cursor_width;
+    height     = g_amirfb_cursor_height;
+    hotspot_x  = g_amirfb_cursor_hotspot_x;
+    hotspot_y  = g_amirfb_cursor_hotspot_y;
+    generation = g_amirfb_cursor_generation;
+    CopyMem(g_amirfb_cursor_mask, mask, (ULONG)sizeof(mask));
+    CopyMem(g_amirfb_cursor_pixels, native_pixels, (ULONG)sizeof(native_pixels));
+    Enable();
+
+    if (width == 0 || height == 0)
+        return;
+
+    pixel_count = (size_t)width * height;
+    for (i = 0; i < pixel_count; i++)
+        dst_pixels[i] = rfb_pixfmt_convert_pixel(native_pixels[i], &c->pixfmt);
+
+    n = rfb_encode_cursor(buf, (uint16_t)hotspot_x, (uint16_t)hotspot_y,
+                          width, height, mask, dst_pixels, &c->pixfmt);
     if (sock_write(c, hdr, rfb_write_update_header(hdr, 1)) < 0)
         return;
     sock_write(c, buf, n);
-    c->cursor_sent = 1;
+    c->cursor_generation_sent = generation;
 }
 
 /* Raw-encode (converting per the client's negotiated pixfmt if needed) an
@@ -499,11 +553,28 @@ static void amirfb_send_content(struct conn *c, uint16_t x, uint16_t y,
  * risk sending a rect sized differently from what a just-sent resize
  * announcement told the client to expect, which a correct client reports
  * as a decode error (seen live as TigerVNC's "Hextile out of bounds"). */
+/* Sends the cursor only when it's genuinely changed since this connection
+ * last got a copy (generation compare, not a one-shot flag -- issue #30
+ * replaces the old #15 single-send-per-connection placeholder with a
+ * live-updating shape, since the real Amiga pointer changes over the
+ * connection's lifetime: image, hotspot, or click-through colours can all
+ * change as the user switches windows/apps). g_amirfb_cursor_generation
+ * of 0 means "nothing captured yet" (very early boot) -- send nothing
+ * rather than a still-empty placeholder. Called both from the full-frame
+ * baseline path and every serve_connection loop iteration (below) so a
+ * mid-session cursor change reaches the client promptly, matching the
+ * unsolicited-update precedent already established for resize (#50). */
+static void amirfb_maybe_send_cursor(struct conn *c)
+{
+    if (c->cursor_supported && g_amirfb_cursor_generation != 0 &&
+        c->cursor_generation_sent != g_amirfb_cursor_generation)
+        amirfb_send_cursor_rect(c);
+}
+
 static void amirfb_send_full_frame(struct conn *c)
 {
     amirfb_send_content(c, 0, 0, c->width, c->height);
-    if (c->cursor_supported && !c->cursor_sent)
-        amirfb_send_cursor_rect(c);
+    amirfb_maybe_send_cursor(c);
 }
 
 /* Detects and handles an Amiga screen-mode switch happening mid-connection
@@ -1323,7 +1394,7 @@ static int serve_connection(int fd)
     c.pending_request     = 0;
     c.pending_incremental = 0;
     c.first_update_pending = 1;
-    c.cursor_sent          = 0;
+    c.cursor_generation_sent = 0;
     c.cursor_supported     = 0;
     /* These three were previously left as stack garbage until the
      * client's SetEncodings message is processed (on_encodings sets
@@ -1478,6 +1549,15 @@ static int serve_connection(int fd)
                 last_tile_scan = now;
             }
         }
+
+        /* issue #30: cursor changes are pushed unsolicited (like the
+         * resize announcements, #50), so this is checked every iteration
+         * rather than only at full-frame time -- otherwise a pointer
+         * shape change mid-connection (switching windows/apps) wouldn't
+         * reach an already-connected client until its next full-frame
+         * resend, which may be arbitrarily far in the future. Cheap when
+         * nothing changed: one generation compare. */
+        amirfb_maybe_send_cursor(&c);
 
         /* Checked on every wake-up regardless of which event fired: a
          * client request and new dirty data can each make the other

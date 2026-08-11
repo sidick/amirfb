@@ -237,7 +237,12 @@ class Session:
     def _decode_cursor(self, w, h):
         bytespp = 4
         mask_row_bytes = (w + 7) // 8
-        self._recv_exact(w * h * bytespp + mask_row_bytes * h)
+        pixels = self._recv_exact(w * h * bytespp)
+        mask = self._recv_exact(mask_row_bytes * h)
+        self.last_cursor_pixels = pixels
+        self.last_cursor_mask = mask
+        self.last_cursor_w = w
+        self.last_cursor_h = h
 
     def read_update(self):
         """Reads exactly one FramebufferUpdate message and decodes/validates

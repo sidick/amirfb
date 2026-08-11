@@ -68,9 +68,6 @@ Connect
   a network you trust.
 
   Known rough edges in this build:
-  - A placeholder mouse pointer is drawn over VNC (a fixed arrow
-    shape) -- it's not yet the real, currently-configured Amiga
-    pointer.
   - Three modes only (800x600/640x480/1024x768, 16-bit colour) -- no
     free mode negotiation yet.
   - TigerVNC on macOS Retina displays has a known client-side scaling

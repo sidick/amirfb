@@ -767,6 +767,94 @@ static void amirfb_capture_active_geometry(struct BoardInfo *bi, struct RenderIn
     }
 }
 
+/* issue #30: polls the real Amiga pointer's current shape into the RFB
+ * server's shared cursor state (AmirfbServerUpdateCursor, rfb_server.h).
+ * No per-change callback exists for a soft-sprite board -- confirmed live
+ * that AmirfbSetSprite always returns FALSE and SetSpritePosition/
+ * SetSpriteImage/SetSpriteColor never fire even once across repeated
+ * pointer moves -- so this is called opportunistically from the same
+ * render-hook call sites amirfb_capture_active_geometry already is,
+ * not from a real event.
+ *
+ * bi->MouseChunky is a per-pixel pen-index buffer (MouseWidth bytes/row,
+ * MouseHeight rows; pen 0 == transparent, confirmed live) -- used only to
+ * build the RFB Cursor validity mask, never sent itself.
+ * bi->MouseImageBuffer is documented as "rendered to the destination
+ * colour format" and confirmed live to already be native R5G6B5
+ * (AMIRFB_BYTESPERPIXEL), MouseWidth*2 bytes/row -- read directly with no
+ * conversion here (per-connection pixfmt conversion happens later, at
+ * RFB send time, in rfb_server.c).
+ *
+ * memcmp-gated against the last-captured copy so AmirfbServerUpdateCursor
+ * (a Disable()/Enable() critical section) is only called on a genuine
+ * change, not on every single render-hook invocation -- most of which
+ * leave the pointer's shape/hotspot untouched.
+ *
+ * `mask`/`pixels` are `static`, NOT stack locals, deliberately -- this is
+ * called from deep within the render-hook call chain (Intuition's own
+ * rendering already has frames on this stack), and the Amiga shell stack
+ * is ~4KB total (CLAUDE.md); mask+pixels together are ~3.3KB
+ * (AMIRFB_CURSOR_MASK_BYTES=192 + AMIRFB_CURSOR_MAX_PIXELS*sizeof(UWORD)
+ * =3072), which silently overran the stack as locals -- confirmed live
+ * (2026-08-11): AmirfbServerTask stopped accepting new connections and no
+ * further render-hook activity was logged at all shortly after the first
+ * few captures, consistent with corrupting whatever's adjacent on the
+ * stack rather than a clean crash. Same rationale as hex_encode_tile's
+ * own `static uint16_t snapshot[]` in rfb_encode.c. Not reentrant, but
+ * this is single-threaded call-hook context, same as that precedent. */
+static void amirfb_poll_cursor(struct BoardInfo *bi)
+{
+    static UBYTE last_mask[AMIRFB_CURSOR_MASK_BYTES];
+    static UWORD last_pixels[AMIRFB_CURSOR_MAX_PIXELS];
+    static UWORD last_width, last_height;
+    static UBYTE last_hotspot_x, last_hotspot_y;
+    static int have_last;
+
+    static UBYTE mask[AMIRFB_CURSOR_MASK_BYTES];
+    static UWORD pixels[AMIRFB_CURSOR_MAX_PIXELS];
+    UWORD width, height;
+    size_t mask_row_bytes, row, col;
+
+    width  = bi->MouseWidth;
+    height = bi->MouseHeight;
+    if (width == 0 || height == 0 ||
+        width > AMIRFB_CURSOR_MAX_WIDTH || height > AMIRFB_CURSOR_MAX_HEIGHT ||
+        bi->MouseChunky == NULL || bi->MouseImageBuffer == NULL)
+        return;
+
+    memset(mask, 0, sizeof(mask));
+    mask_row_bytes = ((size_t)width + 7) / 8;
+    for (row = 0; row < height; row++) {
+        const UBYTE *chunky_row = bi->MouseChunky + row * width;
+        const UWORD *pixel_row =
+            (const UWORD *)(bi->MouseImageBuffer + row * (size_t)width * AMIRFB_BYTESPERPIXEL);
+        UBYTE *mask_row = mask + row * mask_row_bytes;
+
+        for (col = 0; col < width; col++) {
+            pixels[row * width + col] = pixel_row[col];
+            if (chunky_row[col] != 0)
+                mask_row[col / 8] |= (UBYTE)(0x80 >> (col % 8));
+        }
+    }
+
+    if (have_last && width == last_width && height == last_height &&
+        bi->MouseXOffset == last_hotspot_x && bi->MouseYOffset == last_hotspot_y &&
+        memcmp(mask, last_mask, mask_row_bytes * height) == 0 &&
+        memcmp(pixels, last_pixels, (size_t)width * height * sizeof(UWORD)) == 0)
+        return;
+
+    AmirfbServerUpdateCursor(width, height, (WORD)bi->MouseXOffset, (WORD)bi->MouseYOffset,
+                             mask, pixels);
+
+    last_width      = width;
+    last_height     = height;
+    last_hotspot_x  = bi->MouseXOffset;
+    last_hotspot_y  = bi->MouseYOffset;
+    memcpy(last_mask, mask, mask_row_bytes * height);
+    memcpy(last_pixels, pixels, (size_t)width * height * sizeof(UWORD));
+    have_last = 1;
+}
+
 /* Clamps a rect to the currently-active screen bounds, in place --
  * returns FALSE if nothing of it survives (fully off-screen or already
  * empty), TRUE otherwise. Every dirty_rec pushed to the RFB server MUST
@@ -810,6 +898,7 @@ static void AmirfbFillRect(struct BoardInfo *bi __asm("a0"),
 {
     bi->FillRectDefault(bi, ri, x, y, w, h, color, mask, format);
     amirfb_capture_active_geometry(bi, ri);
+    amirfb_poll_cursor(bi);
 
     if (ri->Memory == (APTR)bi->MemoryBase && amirfb_clamp_to_screen(&x, &y, &w, &h)) {
         dirty_rec rec;
@@ -837,6 +926,7 @@ static void AmirfbBlitRect(struct BoardInfo *bi __asm("a0"),
 {
     bi->BlitRectDefault(bi, ri, srcx, srcy, dstx, dsty, w, h, mask, format);
     amirfb_capture_active_geometry(bi, ri);
+    amirfb_poll_cursor(bi);
 
     if (ri->Memory == (APTR)bi->MemoryBase) {
         /* Clamp the destination rect against the screen (same rationale
@@ -916,6 +1006,7 @@ static void amirfb_push_generic_dirty(struct BoardInfo *bi, struct RenderInfo *r
     dirty_rec rec;
 
     amirfb_capture_active_geometry(bi, ri);
+    amirfb_poll_cursor(bi);
 
     if (ri->Memory != (APTR)bi->MemoryBase)
         return;
