@@ -108,6 +108,29 @@ Recovery
   buttons at boot) still works: disable amirfb.card from there, same as
   any other card driver.
 
+Headless machines: FakeNativeModes
+-----------------------------------
+  Some software (games, demos, some Workbench setups) insists on opening
+  a native Amiga chipset screen (PAL/NTSC) rather than a P96/RTG screen,
+  which is a problem if the machine has no real display attached -- that
+  software's screen would be invisible over VNC.
+
+  P96 itself has a fix for this: a "FakeNativeModes" mode, set per
+  monitor via a ToolType. When enabled, P96 transparently redirects
+  native chipset screen opens onto a 640x480 board mode instead -- no
+  driver changes needed, and confirmed working with this build.
+
+  It ships OFF (Devs:Monitors/AmiRFBMon.info has FAKENATIVEMODES=No) so
+  it doesn't surprise you if you still have a real display plugged in
+  too. If the machine is genuinely headless, turn it on:
+    1. Open Devs:Monitors/AmiRFBMon's icon Information window (Workbench
+       Icons menu, or Info from a Shell).
+    2. Change the FAKENATIVEMODES=No ToolType to FAKENATIVEMODES=Yes.
+    3. Save, then reboot.
+  From then on, anything that would have opened a native chipset screen
+  shows up over VNC at 640x480 instead. Set it back to No (and reboot)
+  to undo.
+
 Connect
 -------
   Point any VNC client at <the Amiga's IP address>:5900. No
