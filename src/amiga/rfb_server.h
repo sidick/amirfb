@@ -20,8 +20,12 @@
  * for Phase 1 (this driver supports exactly one board instance). */
 void AmirfbServerTask(void);
 
-/* Call from InitCard before CreateNewProcTagList(NP_Entry=AmirfbServerTask). */
-void AmirfbServerSetFramebuffer(UBYTE *framebuffer);
+/* Call from InitCard before CreateNewProcTagList(NP_Entry=AmirfbServerTask).
+ * issue #63: takes the whole ARENA (bi->MemoryBase/MemorySize) -- the base
+ * doubles as the pre-first-activation default framebuffer and, with size,
+ * as the bounds the SetPanning-tracked g_amirfb_active_fb is clamped
+ * against before the server reads through it. */
+void AmirfbServerSetFramebuffer(UBYTE *framebuffer, ULONG size);
 
 /* Card render hooks (P2, issue #6) call this after performing an
  * accelerated op via its *Default renderer, to record what changed for

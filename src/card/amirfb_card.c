@@ -185,6 +185,24 @@ ULONG g_amirfb_active_geometry =
  * left it black) is more honest than reverting to the splash. */
 UWORD g_amirfb_board_active;
 
+/* issue #63: the DISPLAYED screen's framebuffer base -- published by
+ * AmirfbSetPanning (the one activation vector that carries the bitmap's
+ * address; SetGC's ModeInfo has no address at all), consumed by the render
+ * hooks' "is this op against the visible screen?" gates and by the RFB
+ * server task. P96 places each simultaneously-open screen's bitmap at its
+ * own offset inside our arena (confirmed live: ScreenMode Prefs' Test
+ * screen landed at MemoryBase+0xEA610 while Workbench stayed at
+ * MemoryBase), so the old hardwired bi->MemoryBase gate went stale the
+ * moment a second screen activated. A single aligned 32-bit store/load is
+ * atomic on 68020+, so no Disable() is needed on either side; the brief
+ * (new-geometry, old-base) window between SetGC and SetPanning during one
+ * activation is handled consumer-side (rfb_server.c snapshots + bounds
+ * clamp + full-frame-on-change), not with a lock. NULL until InitCard
+ * points it at bi->MemoryBase (the pre-first-activation default the
+ * splash-era arena content lives at). Same issue-#52 resident-global
+ * pattern as everything above. */
+UBYTE * volatile g_amirfb_active_fb;
+
 /* rtg.library's lib_Version, captured in InitCard (0 until then / if not
  * found). Some BoardInfo vector *parameters* only exist from specific P96
  * releases (iComp wiki version table, issue #20) -- on older cores the
@@ -575,14 +593,25 @@ static void AmirfbSetGC(struct BoardInfo *bi __asm("a0"),
     }
 }
 
-/* No scan-out register to reposition (single fixed-origin framebuffer;
- * scrolling/panning is not part of Phase 1).
+/* issue #63: the one activation vector that carries the DISPLAYED
+ * bitmap's address (a1) -- P96 calls it on every screen activation, in
+ * the SetGC -> SetColorArray -> SetPanning -> SetSwitch -> SetDisplay
+ * sequence (confirmed live on free 40.x, 2026-08-11: fired at boot with
+ * a1 == MemoryBase, again with a distinct in-arena address when
+ * ScreenMode Prefs' Test screen activated, and again with the old
+ * address when that screen closed). Publishes a1 to g_amirfb_active_fb
+ * so the render-hook gates and the RFB server follow whichever screen
+ * is actually being displayed, instead of being hardwired to the
+ * first-opened screen at bi->MemoryBase.
  *
  * Parameter order below mirrors include/p96sdk/boardinfo.h positionally
  * (d0, d3, d1, d2, d7) -- register tags make the *calling* convention
  * order-independent, but plain-C function-pointer-type compatibility is
  * positional, so this must match the header's declaration order exactly
- * or the bi->SetPanning assignment below silently mistypes the pointer. */
+ * or the bi->SetPanning assignment below silently mistypes the pointer.
+ * d3's meaning is contested between internal references (gotchas #4 says
+ * it doesn't exist; the newer functions-core.md disassembly says height)
+ * -- never read it either way. */
 static void AmirfbSetPanning(struct BoardInfo *bi __asm("a0"),
                              UBYTE *memory __asm("a1"),
                              UWORD width __asm("d0"),
@@ -591,8 +620,51 @@ static void AmirfbSetPanning(struct BoardInfo *bi __asm("a0"),
                              WORD yoffset __asm("d2"),
                              RGBFTYPE format __asm("d7"))
 {
-    (void)bi; (void)memory; (void)width; (void)bpr; (void)xoffset;
-    (void)yoffset; (void)format;
+    ULONG geom, frame_bytes;
+
+    (void)bpr; (void)format;
+
+    /* Documented driver obligation (functions-core.md: "must copy d1/d2
+     * into bi->XOffset/YOffset, or sprite positioning breaks"). */
+    bi->XOffset = xoffset;
+    bi->YOffset = yoffset;
+
+    /* SetGC precedes SetPanning within one activation sequence, so the
+     * packed geometry is fresh for this screen by the time we're called. */
+    geom = g_amirfb_active_geometry;
+
+    /* Virtual desktop / autoscroll (a bitmap wider than the mode, panned
+     * via nonzero offsets) needs a separate scan-out stride threaded
+     * through every server send path -- deliberately deferred (issue #63
+     * follow-up). The base is still the right bitmap, so keep tracking
+     * it: the served picture is the bitmap's top-left mode-sized window,
+     * wrong only in origin/stride for this (rare) configuration rather
+     * than serving another screen's bytes entirely. */
+    if (width != AMIRFB_GEOMETRY_WIDTH(geom) || xoffset != 0 || yoffset != 0)
+        KPrintF((CONST_STRPTR)"amirfb: SetPanning: virtual desktop/autoscroll "
+                "unsupported (w=%ld mode=%ld x=%ld y=%ld) -- display may be "
+                "misaligned over VNC\n",
+                (LONG)width, (LONG)AMIRFB_GEOMETRY_WIDTH(geom),
+                (LONG)xoffset, (LONG)yoffset);
+
+    /* Only trust an address our arena actually contains, whole-frame.
+     * P96's allocator can legitimately fall back to system RAM when the
+     * arena is full (seen live during Phase 1) -- system-RAM bitmaps are
+     * freed on screen close and would leave the server reading a
+     * dangling pointer; arena memory is allocated once in FindCard and
+     * never freed, so even a stale in-arena base is always read-safe. */
+    frame_bytes = (ULONG)AMIRFB_GEOMETRY_WIDTH(geom) *
+                  AMIRFB_GEOMETRY_HEIGHT(geom) * AMIRFB_GEOMETRY_BPP(geom);
+    if (!memory || memory < bi->MemoryBase ||
+        memory + frame_bytes > bi->MemoryBase + bi->MemorySize) {
+        KPrintF((CONST_STRPTR)"amirfb: SetPanning: bitmap %lx+%lx outside "
+                "arena %lx+%lx -- not tracking it\n",
+                (ULONG)memory, frame_bytes,
+                (ULONG)bi->MemoryBase, (ULONG)bi->MemorySize);
+        return;
+    }
+
+    g_amirfb_active_fb = memory;
 }
 
 /* Correctness-critical: the actual scan-out/render stride for a width in
@@ -992,7 +1064,11 @@ static void amirfb_capture_active_geometry(struct BoardInfo *bi, struct RenderIn
     ULONG geom;
     size_t i;
 
-    if (ri->Memory != (APTR)bi->MemoryBase || ri->BytesPerRow <= 0)
+    /* issue #63: gate on the DISPLAYED screen's base (SetPanning-tracked),
+     * not bi->MemoryBase -- with two screens open, the visible one's
+     * bitmap is wherever P96's allocator put it, and only ops against IT
+     * are screen changes worth reporting/inferring geometry from. */
+    if (ri->Memory != (APTR)g_amirfb_active_fb || ri->BytesPerRow <= 0)
         return;
 
     /* issue #62: a real render op landed on our framebuffer -- the board
@@ -1182,7 +1258,7 @@ static void AmirfbFillRect(struct BoardInfo *bi __asm("a0"),
     amirfb_capture_active_geometry(bi, ri);
     amirfb_poll_cursor(bi);
 
-    if (ri->Memory == (APTR)bi->MemoryBase && amirfb_clamp_to_screen(&x, &y, &w, &h)) {
+    if (ri->Memory == (APTR)g_amirfb_active_fb && amirfb_clamp_to_screen(&x, &y, &w, &h)) {
         dirty_rec rec;
         memset(&rec, 0, sizeof(rec));
         rec.op    = DIRTY_OP_FILLRECT;
@@ -1210,7 +1286,7 @@ static void AmirfbBlitRect(struct BoardInfo *bi __asm("a0"),
     amirfb_capture_active_geometry(bi, ri);
     amirfb_poll_cursor(bi);
 
-    if (ri->Memory == (APTR)bi->MemoryBase) {
+    if (ri->Memory == (APTR)g_amirfb_active_fb) {
         /* Clamp the destination rect against the screen (same rationale
          * as amirfb_clamp_to_screen's own comment), then carry whatever
          * got trimmed off dstx/dsty's left/top edges over to srcx/srcy
@@ -1290,7 +1366,7 @@ static void amirfb_push_generic_dirty(struct BoardInfo *bi, struct RenderInfo *r
     amirfb_capture_active_geometry(bi, ri);
     amirfb_poll_cursor(bi);
 
-    if (ri->Memory != (APTR)bi->MemoryBase)
+    if (ri->Memory != (APTR)g_amirfb_active_fb)
         return;
 
     if (!amirfb_clamp_to_screen(&x, &y, &w, &h))
@@ -1609,7 +1685,11 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
     if (DOSBase) {
         struct Process *server;
 
-        AmirfbServerSetFramebuffer(bi->MemoryBase);
+        AmirfbServerSetFramebuffer(bi->MemoryBase, bi->MemorySize);
+        /* issue #63: the displayed-screen base starts at the arena base
+         * (what the splash-era zeroed content lives at) until the first
+         * SetPanning reports a real screen's bitmap address. */
+        g_amirfb_active_fb = bi->MemoryBase;
         /* NP_WindowPtr/NP_ConsoleTask default to "same as parent" -- and
          * the parent here is whatever boot-time process is running
          * InitCard (the monitor-loading context), NOT a real caller of

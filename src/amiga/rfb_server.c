@@ -94,11 +94,40 @@ struct Library *KeymapBase;
  * globals rather than bi->CardData fields -- deliberate, not an
  * oversight: see the comment at g_amirfb_password's declaration in
  * src/card/amirfb_card.c for the full reasoning (issue #52). */
+/* issue #63: g_framebuffer is now the ARENA base (default + bounds-clamp
+ * reference), no longer necessarily what gets served -- the displayed
+ * screen's actual base is g_amirfb_active_fb (SetPanning-tracked, see
+ * amirfb_card.h) and every connection snapshots it into c->fb_base via
+ * amirfb_snapshot_base() below. */
 static UBYTE *g_framebuffer;
+static ULONG g_framebuffer_size;
 
-void AmirfbServerSetFramebuffer(UBYTE *framebuffer)
+void AmirfbServerSetFramebuffer(UBYTE *framebuffer, ULONG size)
 {
     g_framebuffer = framebuffer;
+    g_framebuffer_size = size;
+}
+
+/* Snapshot the SetPanning-published displayed-screen base, clamped for
+ * memory safety: during the (new-geometry, old-base) window inside one
+ * activation sequence -- SetGC has fired, SetPanning hasn't yet -- the
+ * pair can transiently disagree, and a base near the arena's end read
+ * against a larger new geometry could walk past the allocation. Fall
+ * back to the arena base whenever the whole w*h*bpp frame doesn't fit
+ * (always safe: AMIRFB_ARENA_MIN_SIZE >= the largest mode, see
+ * amirfb_card.h's compile-time assert). Content may be transiently wrong
+ * for one frame either way; the trailing SetPanning trips the
+ * base-change path in amirfb_handle_mode_switch within one serve-loop
+ * iteration and a correct full frame follows. */
+static const uint8_t *amirfb_snapshot_base(uint16_t w, uint16_t h, uint8_t bpp)
+{
+    UBYTE *base = g_amirfb_active_fb;
+    ULONG frame_bytes = (ULONG)w * h * bpp;
+
+    if (!base || base < g_framebuffer ||
+        base + frame_bytes > g_framebuffer + g_framebuffer_size)
+        return g_framebuffer;
+    return base;
 }
 
 /* ---- dirty-region queue integration (P2, issue #6, completing #5) -------
@@ -256,6 +285,19 @@ struct conn {
                                * the idle splash, not real content -- so
                                * when the board goes active we know to
                                * resend a real full-frame baseline. */
+    const uint8_t *fb_base;   /* issue #63: the displayed screen's
+                               * framebuffer base this connection is
+                               * serving from -- snapshotted (via
+                               * amirfb_snapshot_base) together with
+                               * width/height/native_bpp, by the same
+                               * discipline: every send/scan path reads
+                               * THIS, never g_amirfb_active_fb directly,
+                               * so a rect is always encoded against the
+                               * base its geometry was computed with.
+                               * Compared each loop iteration in
+                               * amirfb_handle_mode_switch to catch a
+                               * screen switch between two same-geometry
+                               * screens (base-only change). */
 };
 
 static int sock_write(void *ctx, const uint8_t *buf, size_t len)
@@ -466,7 +508,7 @@ static void amirfb_send_shadow_rect_clut(struct conn *c, uint16_t x, uint16_t y,
     static uint8_t clut_snapshot[AMIRFB_CLUT_ENTRIES][3];
     static uint8_t batch_buf[AMIRFB_ROW_BATCH_BYTES];
     size_t stride = (size_t)c->width;
-    const uint8_t *src = g_framebuffer + (size_t)y * stride + (size_t)x;
+    const uint8_t *src = c->fb_base + (size_t)y * stride + (size_t)x;
     size_t bytespp = rfb_pixfmt_bytespp(&c->pixfmt);
     size_t row_bytes = (size_t)w * bytespp;
     uint16_t rows_per_batch = (uint16_t)(AMIRFB_ROW_BATCH_BYTES / row_bytes);
@@ -511,22 +553,21 @@ static void amirfb_send_shadow_rect(struct conn *c, uint16_t x, uint16_t y,
     /* The real byte layout P96 is rendering the *active* mode into, not
      * the static array's max-mode bound -- AmirfbCalculateBytesPerRow
      * computes the same width*bytesperpixel for whatever mode is active,
-     * and g_framebuffer is bi->MemoryBase itself (see
-     * AmirfbServerSetFramebuffer), so this must match it exactly. Uses
-     * c->width -- NOT a fresh g_amirfb_active_geometry read -- for the
+     * so this must match it exactly. Uses c->width and c->fb_base -- NOT
+     * fresh g_amirfb_active_geometry/g_amirfb_active_fb reads -- for the
      * same reason as the periodic tile_hash_scan call in serve_connection:
-     * an independent re-read here could observe a newer width than
-     * whatever geometry the rect being sent (x/y/w/h, the caller's
-     * parameters) was actually computed against, misaligning every row
-     * read from g_framebuffer. c->width is always consistent with
-     * whatever's currently being sent, by construction.
+     * an independent re-read here could observe a newer width (or, issue
+     * #63, a newer screen's base) than whatever geometry the rect being
+     * sent (x/y/w/h, the caller's parameters) was actually computed
+     * against, misaligning every row read. c->width/c->fb_base are always
+     * consistent with whatever's currently being sent, by construction.
      *
      * issue #11: CLUT-format screens branch out to
      * amirfb_send_shadow_rect_clut above instead -- a 1-byte/pixel index
      * source has nothing in common with this function's R5G6B5-source
      * logic below (no raw passthrough is ever possible for it). */
     size_t stride = (size_t)c->width * AMIRFB_BYTESPERPIXEL;
-    const uint8_t *src = g_framebuffer + (size_t)y * stride + (size_t)x * AMIRFB_BYTESPERPIXEL;
+    const uint8_t *src = c->fb_base + (size_t)y * stride + (size_t)x * AMIRFB_BYTESPERPIXEL;
     uint16_t row = 0;
 
     if (c->native_bpp == 1) {
@@ -637,8 +678,9 @@ static void amirfb_send_shadow_rect_hextile(struct conn *c, uint16_t x, uint16_t
                                             uint16_t w, uint16_t h)
 {
     static uint8_t buf[AMIRFB_HEXTILE_BUF_LEN];
-    /* Uses c->width, not a fresh g_amirfb_active_geometry read -- see
-     * amirfb_send_shadow_rect's identical comment. */
+    /* Uses c->width/c->fb_base, not fresh g_amirfb_active_geometry/
+     * g_amirfb_active_fb reads -- see amirfb_send_shadow_rect's identical
+     * comment. */
     size_t stride = (size_t)c->width * AMIRFB_BYTESPERPIXEL;
     uint16_t row = 0;
 
@@ -650,7 +692,7 @@ static void amirfb_send_shadow_rect_hextile(struct conn *c, uint16_t x, uint16_t
         if (this_h > RFB_HEXTILE_TILE_SIZE)
             this_h = RFB_HEXTILE_TILE_SIZE;
 
-        n = rfb_encode_hextile(buf, g_framebuffer, stride, x,
+        n = rfb_encode_hextile(buf, c->fb_base, stride, x,
                                (uint16_t)(y + row), w, this_h, &c->pixfmt);
         if (sock_write(c, hdr, rfb_write_update_header(hdr, 1)) < 0)
             return;
@@ -816,25 +858,38 @@ static int amirfb_handle_mode_switch(struct conn *c, rfb_session *sess)
     uint16_t new_w = AMIRFB_GEOMETRY_WIDTH(geom);
     uint16_t new_h = AMIRFB_GEOMETRY_HEIGHT(geom);
     uint8_t new_bpp = (uint8_t)AMIRFB_GEOMETRY_BPP(geom);
+    /* issue #63: the displayed screen's base is part of the change tuple
+     * too -- two simultaneously-open screens of the SAME geometry (the
+     * ScreenMode Prefs Test-with-current-mode case) differ only by base,
+     * and missing that would keep serving the old screen's bytes. */
+    const uint8_t *new_base = amirfb_snapshot_base(new_w, new_h, new_bpp);
 
     /* bpp compared too (issue #11 follow-up): the same resolution now
      * exists at both depths, so an 800x600 16-bit -> 800x600 8-bit
      * switch changes ONLY the format -- dimensions alone would miss it,
      * leaving this connection re-encoding 1-byte pen indices as if they
      * were 2-byte R5G6B5 (or vice versa). */
-    if (new_w == c->width && new_h == c->height && new_bpp == c->native_bpp)
+    if (new_w == c->width && new_h == c->height && new_bpp == c->native_bpp &&
+        new_base == c->fb_base)
         return 0;
 
     dirty_queue_init(&g_dirty_queue);
-    tile_hash_scan(g_framebuffer, (size_t)new_w * new_bpp,
+    tile_hash_scan(new_base, (size_t)new_w * new_bpp,
                    new_w, new_h, g_tile_hashes, NULL, NULL);
 
-    if (rfb_session_notify_resize(sess, new_w, new_h) < 0)
-        return -1;
+    /* A base-only switch (same w/h/bpp) must NOT announce a resize --
+     * there's no size change to tell the client about, and RFC 6143 has
+     * no "same-size resize" concept; the full frame below carries the
+     * new screen's content on its own. */
+    if (new_w != c->width || new_h != c->height || new_bpp != c->native_bpp) {
+        if (rfb_session_notify_resize(sess, new_w, new_h) < 0)
+            return -1;
+    }
 
     c->width      = new_w;
     c->height     = new_h;
     c->native_bpp = new_bpp;
+    c->fb_base    = new_base;
     amirfb_send_full_frame(c);
     c->pending_request      = 0;
     c->pending_incremental  = 0;
@@ -1623,6 +1678,10 @@ static int serve_connection(int fd)
     c.width      = AMIRFB_GEOMETRY_WIDTH(init_geom);
     c.height     = AMIRFB_GEOMETRY_HEIGHT(init_geom);
     c.native_bpp = (uint8_t)AMIRFB_GEOMETRY_BPP(init_geom);
+    /* issue #63: snapshot the displayed screen's base alongside the
+     * geometry it was read with (init_geom) -- same
+     * captured-once-and-kept-consistent discipline as width/height. */
+    c.fb_base    = amirfb_snapshot_base(c.width, c.height, c.native_bpp);
     rfb_pixfmt_r5g6b5(&c.pixfmt);
     if (rfb_session_start(&sess, &cfg, &ops, &c) < 0) {
         KPrintF((CONST_STRPTR)"amirfb: serve_connection: rfb_session_start failed, fd=%ld\n",
@@ -1652,7 +1711,7 @@ static int serve_connection(int fd)
         uint16_t init_h = AMIRFB_GEOMETRY_HEIGHT(init_geom);
 
         dirty_queue_init(&g_dirty_queue);
-        tile_hash_scan(g_framebuffer, (size_t)init_w * AMIRFB_GEOMETRY_BPP(init_geom),
+        tile_hash_scan(c.fb_base, (size_t)init_w * AMIRFB_GEOMETRY_BPP(init_geom),
                       init_w, init_h, g_tile_hashes, NULL, NULL);
         DateStamp(&last_tile_scan);
     }
@@ -1720,7 +1779,7 @@ static int serve_connection(int fd)
          * resend. */
         if (c.showing_splash && g_amirfb_board_active) {
             dirty_queue_init(&g_dirty_queue);
-            tile_hash_scan(g_framebuffer, (size_t)c.width * c.native_bpp,
+            tile_hash_scan(c.fb_base, (size_t)c.width * c.native_bpp,
                           c.width, c.height, g_tile_hashes, NULL, NULL);
             DateStamp(&last_tile_scan);
             amirfb_send_full_frame(&c);   /* board_active -> real content, clears flag */
@@ -1776,7 +1835,7 @@ static int serve_connection(int fd)
             struct DateStamp now;
             DateStamp(&now);
             if (datestamp_elapsed_ticks(&last_tile_scan, &now) >= AMIRFB_TILE_HASH_INTERVAL_TICKS) {
-                tile_hash_scan(g_framebuffer, (size_t)c.width * c.native_bpp,
+                tile_hash_scan(c.fb_base, (size_t)c.width * c.native_bpp,
                               c.width, c.height, g_tile_hashes,
                               amirfb_tile_changed, NULL);
                 last_tile_scan = now;

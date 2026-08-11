@@ -84,6 +84,19 @@ extern ULONG g_amirfb_active_geometry;
  * amirfb_card.c. */
 extern UWORD g_amirfb_board_active;
 
+/* issue #63: the currently-DISPLAYED screen's framebuffer base inside the
+ * arena -- published by AmirfbSetPanning on every screen activation (the
+ * only vector that carries the bitmap address), initialized to
+ * bi->MemoryBase in InitCard. The render hooks gate dirty-tracking on it
+ * (an op against a background screen's bitmap isn't visible and must not
+ * be reported), and the RFB server snapshots it per connection alongside
+ * the packed geometry. Single aligned 32-bit store/load == atomic on
+ * 68020+; the transient (new-geometry, old-base) window during one
+ * activation sequence is handled by the server's consumer-side bounds
+ * clamp + full-frame-on-change, see rfb_server.c. Defined in
+ * amirfb_card.c. */
+extern UBYTE * volatile g_amirfb_active_fb;
+
 #define AMIRFB_GEOMETRY_CLUT_BIT 0x8000u
 
 #define AMIRFB_PACK_GEOMETRY(w, h, bpp) \
