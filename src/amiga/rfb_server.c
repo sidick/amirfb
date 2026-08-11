@@ -104,7 +104,18 @@ static LONG g_dirty_signal_num = -1;   /* AllocSignal() result; -1 = none alloca
 
 void AmirfbServerPushDirty(const dirty_rec *rec)
 {
+    /* issue #53: the periodic tile-hash scan (amirfb_tile_changed, below)
+     * also calls dirty_queue_push() directly, from the consumer's own
+     * task -- making it a second producer alongside card hooks, which can
+     * run "sometimes at interrupt time" per CLAUDE.md. Without this,
+     * a hook could preempt the tile-hash scan's own push mid-write to
+     * recs[]/tail, and both writers advancing tail leaves one ring slot
+     * never actually written. Disable()/Enable() (not Forbid()/Permit(),
+     * which don't block interrupts) makes both push sites mutually
+     * exclusive against each other and against interrupt-time hooks. */
+    Disable();
     dirty_queue_push(&g_dirty_queue, rec);
+    Enable();
     if (g_server_task && g_dirty_signal_num >= 0)
         Signal(g_server_task, 1UL << g_dirty_signal_num);
 }
@@ -143,7 +154,12 @@ static void amirfb_tile_changed(void *ctx, uint16_t x, uint16_t y, uint16_t w, u
     memset(&rec, 0, sizeof(rec));
     rec.op = DIRTY_OP_GENERIC;
     rec.x = x; rec.y = y; rec.w = w; rec.h = h;
+    /* See the matching Disable()/Enable() comment in AmirfbServerPushDirty
+     * (issue #53) -- this is the tile-hash scan's own push, the second
+     * producer that needs to be mutually exclusive with card hooks. */
+    Disable();
     dirty_queue_push(&g_dirty_queue, &rec);
+    Enable();
 }
 
 struct conn {
@@ -507,7 +523,7 @@ static int amirfb_handle_mode_switch(struct conn *c, rfb_session *sess)
     if (new_w == c->width && new_h == c->height)
         return 0;
 
-    dirty_queue_init(&g_dirty_queue, new_w, new_h);
+    dirty_queue_init(&g_dirty_queue);
     tile_hash_scan(g_framebuffer, (size_t)new_w * AMIRFB_BYTESPERPIXEL,
                    new_w, new_h, g_tile_hashes, NULL, NULL);
 
@@ -1298,13 +1314,12 @@ static int serve_connection(int fd)
     /* Fresh connection: discard any dirty state accumulated before this
      * client connected (or left over from a previous one, since the
      * queue is global) -- first_update_pending forces a full baseline
-     * frame regardless of what's drained here. Re-initialising (rather
-     * than draining) also re-applies the *current* geometry to the
-     * queue's screen_w/h (issue #29): dirty_queue_init was previously
-     * only ever called once at server startup, which could race the
-     * card hooks' very first mode-activation capture -- doing it
+     * frame regardless of what's drained here. Re-initialising rather
+     * than draining (issue #29): dirty_queue_init was previously only
+     * ever called once at server startup, which could race the card
+     * hooks' very first mode-activation capture -- doing it
      * per-connection instead means every connection, even the first,
-     * always sees the real active mode's dimensions. Also re-primes the
+     * starts from a clean queue. Also re-primes the
      * tile-hash baseline to the screen's current content: that baseline
      * frame already covers everything up to this instant, so only
      * genuinely new changes from here on need a tile-hash-driven resend.
@@ -1317,7 +1332,7 @@ static int serve_connection(int fd)
         uint16_t init_w = AMIRFB_GEOMETRY_WIDTH(init_geom);
         uint16_t init_h = AMIRFB_GEOMETRY_HEIGHT(init_geom);
 
-        dirty_queue_init(&g_dirty_queue, init_w, init_h);
+        dirty_queue_init(&g_dirty_queue);
         tile_hash_scan(g_framebuffer, (size_t)init_w * AMIRFB_BYTESPERPIXEL,
                       init_w, init_h, g_tile_hashes, NULL, NULL);
     }

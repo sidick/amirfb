@@ -1,8 +1,8 @@
 /*
  * Host unit tests for the dirty-region ring buffer (Phase 2, issue #5):
- * push/pop ordering, wraparound, the coalesce-under-pressure policy, and
- * the full-screen-dirty degrade path. No Amiga, no emulator -- pure data
- * structure logic, run via `make test`.
+ * push/pop ordering, wraparound, the coalesce-threshold degrade policy
+ * (issue #53), and the full-screen-dirty degrade path. No Amiga, no
+ * emulator -- pure data structure logic, run via `make test`.
  */
 #include <stdio.h>
 #include <string.h>
@@ -32,7 +32,7 @@ static void test_empty_queue(void)
     dirty_queue q;
     dirty_rec out[4];
 
-    dirty_queue_init(&q, 800, 600);
+    dirty_queue_init(&q);
     CHECK(dirty_queue_pop(&q, out, 4) == 0);
     CHECK(dirty_queue_take_full_screen(&q) == 0);
 }
@@ -43,7 +43,7 @@ static void test_basic_push_pop_order(void)
     dirty_rec out[8];
     size_t n;
 
-    dirty_queue_init(&q, 800, 600);
+    dirty_queue_init(&q);
     {
         dirty_rec r = make_rec(DIRTY_OP_FILLRECT, 10, 20, 30, 40);
         r.color = 0xF800;
@@ -73,7 +73,7 @@ static void test_pop_respects_max(void)
     dirty_rec out[8];
     int i;
 
-    dirty_queue_init(&q, 800, 600);
+    dirty_queue_init(&q);
     for (i = 0; i < 5; i++) {
         dirty_rec r = make_rec(DIRTY_OP_GENERIC, i, i, 1, 1);
         dirty_queue_push(&q, &r);
@@ -95,7 +95,7 @@ static void test_wraparound(void)
     dirty_rec out[1];
     int i;
 
-    dirty_queue_init(&q, 800, 600);
+    dirty_queue_init(&q);
     for (i = 0; i < DIRTY_QUEUE_CAPACITY * 3 + 5; i++) {
         dirty_rec r = make_rec(DIRTY_OP_GENERIC, i & 0xFFFF, 0, 1, 1);
         dirty_queue_push(&q, &r);
@@ -106,95 +106,78 @@ static void test_wraparound(void)
 }
 
 /* Push enough records without draining to cross the coalesce threshold;
- * subsequent pushes should merge into the last record (bounding union,
- * downgraded to GENERIC) rather than growing the queue further. */
+ * the crossing push must degrade straight to full-screen-dirty rather
+ * than mutate the already-published last record in place (issue #53 --
+ * that record sits within [head, tail), visible to a consumer that could
+ * be mid-copy inside dirty_queue_pop()). */
 static void test_coalesce_under_pressure(void)
 {
     dirty_queue q;
     dirty_rec out[DIRTY_QUEUE_CAPACITY];
-    size_t n;
     int i;
 
-    dirty_queue_init(&q, 800, 600);
+    dirty_queue_init(&q);
     for (i = 0; i < DIRTY_QUEUE_COALESCE_THRESHOLD; i++) {
         dirty_rec r = make_rec(DIRTY_OP_FILLRECT, i, 0, 1, 1);
         dirty_queue_push(&q, &r);
     }
     CHECK(q.tail - q.head == (uint32_t)DIRTY_QUEUE_COALESCE_THRESHOLD);
+    CHECK(q.full_screen_dirty == 0);
 
-    /* This push should coalesce, not grow the queue. */
+    /* This push crosses the threshold: degrade, don't grow or mutate. */
     {
         dirty_rec r = make_rec(DIRTY_OP_FILLRECT, 500, 500, 2, 2);
         dirty_queue_push(&q, &r);
     }
+    CHECK(q.full_screen_dirty == 1);
+    /* Records queued before the threshold was crossed are untouched --
+     * the degrade flag doesn't rewrite them, just supersedes them. */
     CHECK(q.tail - q.head == (uint32_t)DIRTY_QUEUE_COALESCE_THRESHOLD);
-    CHECK(q.full_screen_dirty == 0);
-
-    n = dirty_queue_pop(&q, out, DIRTY_QUEUE_CAPACITY);
-    CHECK(n == (size_t)DIRTY_QUEUE_COALESCE_THRESHOLD);
-    /* The last record was coalesced: bounding union of (thresh-1,0,1,1)
-     * and (500,500,2,2), downgraded to GENERIC. */
     {
-        const dirty_rec *last = &out[n - 1];
-        CHECK(last->op == DIRTY_OP_GENERIC);
-        CHECK(last->x == (uint16_t)(DIRTY_QUEUE_COALESCE_THRESHOLD - 1));
-        CHECK(last->y == 0);
-        CHECK(last->x + last->w == 502); /* 500+2 */
-        CHECK(last->y + last->h == 502);
+        size_t n = dirty_queue_pop(&q, out, 1);
+        CHECK(n == 1);
+        CHECK(out[0].op == DIRTY_OP_FILLRECT && out[0].x == 0);
     }
-    /* Earlier records untouched by the merge. */
-    CHECK(out[0].op == DIRTY_OP_FILLRECT && out[0].x == 0);
 }
 
-static void test_union_rect_math(void)
+/* Further pushes once full_screen_dirty is set must be pure no-ops --
+ * checked directly rather than via any leftover union/area arithmetic
+ * (issue #53 removed the area-based coalescing path entirely). */
+static void test_pushes_after_degrade_are_noop(void)
 {
     dirty_queue q;
-    dirty_rec out[DIRTY_QUEUE_CAPACITY];
     int i;
 
-    /* Fill to exactly the threshold with distinct rects, then push one
-     * disjoint rect and check the union covers precisely both bounding
-     * boxes (not e.g. an off-by-one). */
-    dirty_queue_init(&q, 800, 600);
-    for (i = 0; i < DIRTY_QUEUE_COALESCE_THRESHOLD - 1; i++) {
+    dirty_queue_init(&q);
+    for (i = 0; i < DIRTY_QUEUE_COALESCE_THRESHOLD; i++) {
         dirty_rec r = make_rec(DIRTY_OP_GENERIC, 0, 0, 1, 1);
         dirty_queue_push(&q, &r);
     }
     {
-        dirty_rec r = make_rec(DIRTY_OP_FILLRECT, 10, 10, 5, 5); /* covers (10,10)-(15,15) */
+        dirty_rec r = make_rec(DIRTY_OP_FILLRECT, 1, 1, 1, 1);
         dirty_queue_push(&q, &r);
     }
+    CHECK(q.full_screen_dirty == 1);
     {
-        dirty_rec r = make_rec(DIRTY_OP_FILLRECT, 20, 5, 3, 3); /* covers (20,5)-(23,8) */
+        uint32_t tail_before = q.tail;
+        dirty_rec r = make_rec(DIRTY_OP_GENERIC, 999, 999, 1, 1);
         dirty_queue_push(&q, &r);
-    }
-
-    dirty_queue_pop(&q, out, DIRTY_QUEUE_CAPACITY);
-    {
-        const dirty_rec *last = &out[DIRTY_QUEUE_COALESCE_THRESHOLD - 1];
-        /* union of (10,10,5,5) and (20,5,3,3): x=min(10,20)=10, y=min(10,5)=5,
-         * x2=max(15,23)=23, y2=max(15,8)=15 -> x=10,y=5,w=13,h=10 */
-        CHECK(last->x == 10 && last->y == 5);
-        CHECK(last->w == 13 && last->h == 10);
-        CHECK(last->op == DIRTY_OP_GENERIC);
+        CHECK(q.tail == tail_before);
+        CHECK(q.full_screen_dirty == 1);
     }
 }
 
-/* Cross the coalesce threshold with tiny rects (no degrade yet -- their
- * merged area is negligible), then push one large rect that alone
- * exceeds the degrade-area fraction of the 800x600 screen. This is the
- * real trigger for "degrading in the limit to a single full-screen-dirty
- * flag": count freezes at the threshold once coalescing starts, so it
- * can never itself reach DIRTY_QUEUE_CAPACITY (the bug this test caught
- * in its first version, which tried exactly that and never saw the flag
- * get set). */
+/* Exercises the full degrade/take/reuse cycle: crossing the threshold
+ * sets the flag, dirty_queue_take_full_screen() consumes it exactly
+ * once and discards whatever was still queued, and the queue is usable
+ * again afterward. */
 static void test_full_screen_degrade(void)
 {
     dirty_queue q;
     dirty_rec out[DIRTY_QUEUE_CAPACITY];
     int i;
 
-    dirty_queue_init(&q, 800, 600);
+    dirty_queue_init(&q);
     for (i = 0; i < DIRTY_QUEUE_COALESCE_THRESHOLD; i++) {
         dirty_rec r = make_rec(DIRTY_OP_GENERIC, i, 0, 1, 1);
         dirty_queue_push(&q, &r);
@@ -202,7 +185,6 @@ static void test_full_screen_degrade(void)
     CHECK(q.full_screen_dirty == 0);
 
     {
-        /* 700*600 = 420,000, well past 3/4 of 800*600 = 360,000. */
         dirty_rec r = make_rec(DIRTY_OP_FILLRECT, 0, 0, 700, 600);
         dirty_queue_push(&q, &r);
     }
@@ -239,7 +221,7 @@ int main(void)
     test_pop_respects_max();
     test_wraparound();
     test_coalesce_under_pressure();
-    test_union_rect_math();
+    test_pushes_after_degrade_are_noop();
     test_full_screen_degrade();
 
     if (failures) {

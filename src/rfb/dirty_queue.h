@@ -23,23 +23,25 @@
  *
  * The producer never blocks: dirty_queue_push() always returns
  * immediately. Under pressure (queue past its coalesce threshold) it
- * merges the incoming rect into the most recent record instead of
- * appending a new one, downgrading that record to DIRTY_OP_GENERIC
- * (always a safe superset: "just re-scan this rect from the shadow
- * buffer", regardless of which operations contributed to it). Once
- * coalescing starts, tail stops advancing -- count freezes at the
- * threshold, so a naive "queue is completely full" check could never
- * fire through push() alone (a real bug this module's own host tests
- * caught). The actual "degrading in the limit" trigger the proposal
- * describes is area-based instead: if the coalesced rect grows to cover
- * most of the screen (dirty_queue_init()'s screen_w/screen_h), tracking
- * it as a rect at all has stopped being worthwhile, so the driver sets
- * the full-screen-dirty flag -- a safe superset of everything queued so
- * far -- and leaves the stale ring contents for the consumer to discard
- * (dirty_queue_take_full_screen() resets head=tail, since only the
- * consumer may write head). This is the proposal's "self-regulating
- * scheme": slow clients (a slow-draining server) get fewer, larger
- * updates, never more queue pressure fed back into the producer.
+ * sets the full-screen-dirty flag once the queue is under enough
+ * pressure (DIRTY_QUEUE_COALESCE_THRESHOLD) rather than keep appending
+ * -- a safe superset of everything queued so far -- and leaves the stale
+ * ring contents for the consumer to discard (dirty_queue_take_full_screen()
+ * resets head=tail, since only the consumer may write head). This is the
+ * proposal's "self-regulating scheme": slow clients (a slow-draining
+ * server) get fewer, larger updates, never more queue pressure fed back
+ * into the producer.
+ *
+ * issue #53: this used to merge the incoming rect into the most recently
+ * pushed record in place (growing a union rect, downgrading it to
+ * DIRTY_OP_GENERIC) and only degrade to full-screen-dirty once that
+ * union's area crossed a fraction of the screen. That mutated a record
+ * already within [head, tail) -- visible to a consumer that could be
+ * mid-copy inside dirty_queue_pop() -- so a producer push landing at just
+ * the wrong instant could hand back a torn struct. Degrading straight to
+ * full-screen-dirty the moment the threshold is crossed removes the
+ * mutation entirely: the only write at/above threshold is the flag
+ * itself, already producer-owned by contract.
  */
 #ifndef AMIRFB_DIRTY_QUEUE_H
 #define AMIRFB_DIRTY_QUEUE_H
@@ -82,16 +84,9 @@ typedef struct {
     uint32_t head;   /* consumer-owned: only the consumer writes this */
     uint32_t tail;   /* producer-owned: only the producer writes this */
     uint8_t  full_screen_dirty;  /* degrade flag: producer sets, consumer clears */
-    uint16_t screen_w, screen_h; /* set once by dirty_queue_init(); see below */
 } dirty_queue;
 
-/* screen_w/screen_h are needed only to recognise "the coalesced rect
- * already covers most of the screen" (see dirty_queue_push()) -- the
- * degrade path a naive count-based check can't reach, since once
- * coalescing starts, tail stops advancing and count freezes at the
- * threshold forever (a real bug caught by this module's own host tests:
- * the queue can never actually run out of room through push() alone). */
-void dirty_queue_init(dirty_queue *q, uint16_t screen_w, uint16_t screen_h);
+void dirty_queue_init(dirty_queue *q);
 
 /* Producer side. Never blocks, never fails -- see the coalescing/degrade
  * policy above. */
