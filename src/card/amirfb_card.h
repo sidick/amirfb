@@ -89,6 +89,29 @@ extern ULONG g_amirfb_active_geometry;
 #define AMIRFB_ARENA_MAX_SIZE ((ULONG)32 * 1024 * 1024)  /* generous, not a real limit */
 #define AMIRFB_ARENA_DEFAULT_FRACTION 4                  /* 1/4 of largest free block */
 
+/* issue #34: compile-time guarantee that the arena floor can always fit
+ * the largest registered mode's exact framebuffer (AMIRFB_MAX_WIDTH/
+ * HEIGHT above, kept in sync with g_modes by hand). Without this tie, a
+ * future increment that grows AMIRFB_MAX_WIDTH/HEIGHT (a new, bigger mode)
+ * without also raising this floor would silently reintroduce a real bug
+ * found live investigating #34: with an arena smaller than the largest
+ * mode, P96 never actually places a bitmap at bi->MemoryBase (confirmed
+ * live: no render hook fires at all, ri->Memory never matches, so
+ * g_amirfb_active_geometry never advances off its compile-time default)
+ * -- but the RFB server still reads that many bytes from g_framebuffer
+ * regardless of whether anything real is there, straight past the end of
+ * the real AllocMem() block FindCard reserved and into whatever's
+ * adjacent in the fast-RAM heap, leaking arbitrary guest memory over the
+ * wire as bogus "framebuffer content" (reproduced live with an
+ * artificially shrunk AMIRFB_ARENA_MIN_SIZE). The relationship already
+ * holds today (2MB vs 1024x768x2=1,572,864) -- this just makes it a build
+ * failure instead of a silent landmine if it's ever violated. Classic
+ * negative-array-size idiom, not C11 _Static_assert: -std=c99 doesn't
+ * guarantee that's available. */
+typedef char amirfb_arena_fits_largest_mode[
+    (AMIRFB_ARENA_MIN_SIZE >= (ULONG)AMIRFB_MAX_WIDTH * AMIRFB_MAX_HEIGHT * AMIRFB_BYTESPERPIXEL)
+    ? 1 : -1];
+
 /* VNC Authentication password (issue #14), read from the monitor icon's
  * PASSWORD= tooltype by InitCard; empty means "not configured" (RFB
  * server offers no-auth None only, unchanged from before this existed).
@@ -101,5 +124,11 @@ extern ULONG g_amirfb_active_geometry;
  * into rather than overflow. */
 #define AMIRFB_PASSWORD_MAXLEN 32
 extern char g_amirfb_password[AMIRFB_PASSWORD_MAXLEN + 1];
+
+/* issue #34 (observation 7, expunge/teardown ordering): this library's
+ * own name, exported so AmirfbServerTask (rfb_server.c) can OpenLibrary()
+ * itself at startup and pin lib_OpenCnt above zero for as long as the
+ * server process exists -- see that call site's own comment for why. */
+extern const char LibName[];
 
 #endif /* AMIRFB_CARD_H */

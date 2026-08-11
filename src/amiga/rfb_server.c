@@ -1619,6 +1619,20 @@ void AmirfbServerTask(void)
     int consecutive_auth_failures = 0;
     struct sockaddr_in addr;
 
+    /* issue #34 (observation 7): pin our own library open for as long as
+     * this process exists, so LibExpunge can never free the code segment
+     * this process is executing out from under it -- even if the caller
+     * (rtg.library)'s own OpenLibrary reference were somehow dropped
+     * early. "Dormant in practice" today (rtg.library never expunges a
+     * running .card) per that observation's own framing -- this turns
+     * "never expunge once the server is running" from a documented
+     * convention nothing actually enforces into a real, code-level
+     * guarantee. Never closed: this task's own loop below never
+     * intentionally exits, so the reference is simply held for the
+     * process's whole lifetime, same as a real board's memory is never
+     * freed either (see FindCard's own comment on the arena). */
+    OpenLibrary((STRPTR)LibName, 0);
+
     /* g_dirty_queue starts implicitly zeroed (static global, no explicit
      * init needed for the brief pre-first-connection window) --
      * serve_connection now calls dirty_queue_init() itself, once per

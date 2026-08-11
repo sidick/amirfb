@@ -194,7 +194,7 @@ static UWORD g_amirfb_rtg_version;
 
 /* ---- identity ---------------------------------------------------------- */
 
-static const char LibName[]     = "amirfb.card";
+const char LibName[]     = "amirfb.card";
 static const char LibIdString[] = AMIRFB_VERSTRING "\r\n";
 
 #define LIBVERSION  0
@@ -347,6 +347,16 @@ static BOOL FindCard(struct BoardInfo *bi __asm("a0"),
     bi->MemorySize   = arena_size;
     bi->RegisterBase = NULL;            /* no MMIO -- pure software board */
 
+    /* issue #34 (observation 7): this arena is deliberately never freed --
+     * there is no bi->FreeCard-style vector to hook, and a real board's
+     * VRAM isn't "freed" when its driver's use of it ends either, so this
+     * matches real hardware's own lifetime contract rather than being an
+     * oversight. The one theoretical leak this doesn't cover -- FindCard
+     * succeeding but the caller (rtg.library) never calling InitCard at
+     * all, e.g. some other validation of ITS OWN failing first -- has no
+     * vector for us to observe or react to either; accepted as an
+     * unreachable-in-practice edge case (same "dormant in practice"
+     * class as LibExpungeInternal's own comment below), not fixed here. */
     return TRUE;
 }
 
@@ -1396,6 +1406,21 @@ LibOpen(struct CardBase *base __asm("a6"))
     return base;
 }
 
+/* issue #34 (observation 7): expunge/teardown ordering. Standard AUTOINIT
+ * boilerplate -- frees the library's own code/data segment once
+ * lib_OpenCnt reaches zero, deferred via LIBF_DELEXP while still open.
+ *
+ * Dormant in practice: rtg.library never expunges a running .card, and
+ * once InitCard has spawned the RFB server process, that process's own
+ * OpenLibrary() call in AmirfbServerTask (rfb_server.c) pins lib_OpenCnt
+ * above zero for the process's entire (never-exiting) lifetime regardless
+ * -- so the free path below can only run before that pin exists (i.e.
+ * before/during a FindCard+InitCard pair that hasn't reached the server
+ * spawn yet), which is a narrow, ordinary "board never got initialised"
+ * teardown, not a "server keeps running on freed code" hazard. The
+ * FindCard arena is intentionally NOT freed here or anywhere else (see
+ * FindCard's own comment) -- this function's job is only the library's
+ * code/data segment, never the board's memory. */
 static BPTR
 LibExpungeInternal(struct CardBase *base)
 {
