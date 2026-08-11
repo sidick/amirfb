@@ -633,18 +633,46 @@ static void AmirfbSetPanning(struct BoardInfo *bi __asm("a0"),
      * packed geometry is fresh for this screen by the time we're called. */
     geom = g_amirfb_active_geometry;
 
-    /* Virtual desktop / autoscroll (a bitmap wider than the mode, panned
-     * via nonzero offsets) needs a separate scan-out stride threaded
-     * through every server send path -- deliberately deferred (issue #63
-     * follow-up). The base is still the right bitmap, so keep tracking
-     * it: the served picture is the bitmap's top-left mode-sized window,
-     * wrong only in origin/stride for this (rare) configuration rather
-     * than serving another screen's bytes entirely. */
-    if (width != AMIRFB_GEOMETRY_WIDTH(geom) || xoffset != 0 || yoffset != 0)
-        KPrintF((CONST_STRPTR)"amirfb: SetPanning: virtual desktop/autoscroll "
-                "unsupported (w=%ld mode=%ld x=%ld y=%ld) -- display may be "
-                "misaligned over VNC\n",
-                (LONG)width, (LONG)AMIRFB_GEOMETRY_WIDTH(geom),
+    /* Virtual desktop / autoscroll (issue #64, per Simon: disable rather
+     * than support). On P96 3.3.1+/V44 the oversized screen never gets
+     * this far -- AmirfbCalculateBytesPerRow refuses its allocation. On
+     * the free 40.x baseline that refusal is impossible (no ModeInfo
+     * parameter exists there to tell a screen bitmap from an off-screen
+     * one), so when an oversized bitmap IS displayed, adopt its real
+     * width as the served geometry: d0 is the bitmap's actual scan-out
+     * stride in pixels, so serving d0 x mode-height shows the full
+     * desktop width unsheared (mode-height top slice vertically) --
+     * and, critically, keeps the geometry's stride consistent with the
+     * render ops' real BytesPerRow, so amirfb_capture_active_geometry's
+     * stride fallback can't misidentify the mode (observed live
+     * 2026-08-11: a 1024-wide desktop on the 800x600 mode got
+     * misdetected as 1024x768, whose over-tall scan read past the
+     * bitmap and whose misannounced width opened the path to a guest
+     * wedge via out-of-viewport pointer injection). Nonzero pan offsets
+     * stay unsupported (the full width is served anyway, and
+     * bi->XOffset/YOffset are stored above per contract). */
+    if (width != AMIRFB_GEOMETRY_WIDTH(geom)) {
+        if (width > 0 && width <= AMIRFB_MAX_WIDTH) {
+            geom = AMIRFB_PACK_GEOMETRY(width, AMIRFB_GEOMETRY_HEIGHT(geom),
+                                        AMIRFB_GEOMETRY_BPP(geom));
+            g_amirfb_active_geometry = geom;
+            KPrintF((CONST_STRPTR)"amirfb: SetPanning: virtual desktop -- "
+                    "serving full bitmap width %ld (mode-height slice)\n",
+                    (LONG)width);
+        } else {
+            /* Wider than the tile-hash arrays are sized for: cannot be
+             * served at its real stride, and serving at the mode width
+             * would shear -- keep the previous screen's base/geometry
+             * (stale but coherent) rather than corrupt. */
+            KPrintF((CONST_STRPTR)"amirfb: SetPanning: bitmap width %ld "
+                    "exceeds max %ld -- not tracking this screen\n",
+                    (LONG)width, (LONG)AMIRFB_MAX_WIDTH);
+            return;
+        }
+    }
+    if (xoffset != 0 || yoffset != 0)
+        KPrintF((CONST_STRPTR)"amirfb: SetPanning: pan offsets x=%ld y=%ld "
+                "unsupported (issue #64) -- full width is served regardless\n",
                 (LONG)xoffset, (LONG)yoffset);
 
     /* Only trust an address our arena actually contains, whole-frame.
@@ -705,12 +733,35 @@ static UWORD AmirfbCalculateBytesPerRow(struct BoardInfo *bi __asm("a0"),
      * this board's only 1-byte/pixel format; anything else is R5G6B5.
      * That same knowledge feeds the bpp bit of the opportunistic
      * geometry capture here too, not just the return value. */
-    if (g_amirfb_rtg_version >= AMIRFB_RTG_VERSION_CBPR_HAS_MODEINFO &&
-        mi && mi->Width > 0 && mi->Width <= AMIRFB_MAX_WIDTH &&
-        mi->Height > 0 && mi->Height <= AMIRFB_MAX_HEIGHT) {
-        g_amirfb_active_geometry =
-            AMIRFB_PACK_GEOMETRY(mi->Width, mi->Height,
-                                 format == RGBFB_CLUT ? 1 : 2);
+    if (g_amirfb_rtg_version >= AMIRFB_RTG_VERSION_CBPR_HAS_MODEINFO && mi) {
+        /* issue #64 (per Simon: users can define any mode they want in
+         * Picasso96Settings, so virtual/autoscroll desktops add nothing
+         * this board needs -- disable rather than support them): a
+         * displayable bitmap (mi != NULL) LARGER than its mode means P96
+         * would need panning -- the documented contract ("return 0 if
+         * the bitmap cannot be realised"; "if the ModeInfo dimensions
+         * differ from d0/d1, panning will be needed and stricter limits
+         * may apply") makes returning 0 the sanctioned refusal, failing
+         * the oversized screen at open time. Off-screen bitmaps
+         * (mi == NULL) are unaffected. Only possible on P96 3.3.1+/V44
+         * cores, where mi/d1 exist at all -- the free 40.x baseline
+         * can't distinguish the cases, so there SetPanning degrades
+         * gracefully instead (adopts the bitmap width; see
+         * AmirfbSetPanning). */
+        if (width > mi->Width || height_331 > mi->Height) {
+            KPrintF((CONST_STRPTR)"amirfb: CalculateBytesPerRow: refusing "
+                    "oversized displayable bitmap %ldx%ld on %ldx%ld mode "
+                    "(virtual desktop/autoscroll unsupported, issue #64)\n",
+                    (LONG)width, (LONG)height_331,
+                    (LONG)mi->Width, (LONG)mi->Height);
+            return 0;
+        }
+        if (mi->Width > 0 && mi->Width <= AMIRFB_MAX_WIDTH &&
+            mi->Height > 0 && mi->Height <= AMIRFB_MAX_HEIGHT) {
+            g_amirfb_active_geometry =
+                AMIRFB_PACK_GEOMETRY(mi->Width, mi->Height,
+                                     format == RGBFB_CLUT ? 1 : 2);
+        }
     }
     return (UWORD)(width * (format == RGBFB_CLUT ? 1 : AMIRFB_BYTESPERPIXEL));
 }
