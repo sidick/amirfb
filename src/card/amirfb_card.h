@@ -17,7 +17,20 @@
 
 #define AMIRFB_DEFAULT_WIDTH     800
 #define AMIRFB_DEFAULT_HEIGHT    600
-#define AMIRFB_BYTESPERPIXEL     2                                   /* R5G6B5 */
+
+/* R5G6B5's bytesperpixel -- since issue #11 (8-bit CLUT) this is NOT the
+ * only format any more (a CLUT mode is 1 byte/pixel), so this constant
+ * is now only correct for (a) the R5G6B5 default before any hook has
+ * captured a real active mode, and (b) the arena-size worst-case
+ * assertion below (2 bytes/pixel is still the largest of the two).
+ * Everywhere a stride/size genuinely depends on the CURRENTLY ACTIVE
+ * mode must go through amirfb_bytesperpixel_for_mode() instead --
+ * see its own comment in amirfb_card.c for why that needs no new
+ * shared/racy state, and why it keys on the (width, height) pair
+ * rather than width alone. */
+#define AMIRFB_BYTESPERPIXEL     2
+
+UBYTE amirfb_bytesperpixel_for_mode(UWORD width, UWORD height);
 
 /* The largest width/height across g_modes (amirfb_card.c) -- must be kept
  * in sync with that table by hand (update both together), since these

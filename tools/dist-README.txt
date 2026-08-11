@@ -11,7 +11,8 @@ What's in this archive
 -----------------------
   amirfb.card          The driver itself.
   Picasso96Settings    Tells Picasso96 about this board's supported
-                        modes (800x600, 640x480, 1024x768, all 16-bit).
+                        modes (800x600, 640x480, 1024x768 in 16-bit,
+                        plus 640x512 in 8-bit/256-colour).
                         Required -- without it the driver still runs,
                         but no usable resolution is offered at all.
   ScreenMode.prefs     A known-good ScreenMode prefs file that makes
@@ -41,9 +42,10 @@ Install
      newly-copied .card file needs a reboot to be picked up -- just
      dropping the file in isn't enough on its own.
   4. After rebooting, open Workbench's own Prefs/ScreenMode. You
-     should see three new mode entries from this driver (800x600,
-     640x480, 1024x768, all 16-bit -- board name is "uaegfx", this
-     driver's compatibility identity, not "amirfb.card"). Select the
+     should see four new mode entries from this driver (800x600,
+     640x480, 1024x768 in 16-bit, plus 640x512 in 8-bit/256-colour --
+     board name is "uaegfx", this driver's compatibility identity, not
+     "amirfb.card"). Select the
      one you want and click:
        - Use   to switch to it live, for that session only (easiest
                 way to try it out -- reboot or pick your old mode to
@@ -85,8 +87,11 @@ Connect
   a network you trust.
 
   Known rough edges in this build:
-  - Three modes only (800x600/640x480/1024x768, 16-bit colour) -- no
-    free mode negotiation yet.
+  - Four modes only (800x600/640x480/1024x768 in 16-bit,
+    640x512 in 8-bit) -- no free mode negotiation yet.
+  - On the 8-bit screen, the mouse pointer shown over VNC doesn't
+    update its shape/colours (it keeps whatever was last captured on a
+    16-bit screen); everything else works, including palette changes.
   - TigerVNC on macOS Retina displays has a known client-side scaling
     bug (unrelated to this driver -- github.com/TigerVNC/tigervnc,
     issue #805) that can make the picture look oddly anchored/sized;

@@ -230,9 +230,18 @@ static const char LibIdString[] = AMIRFB_VERSTRING "\r\n";
  * width, since that function identifies the active mode from render-op
  * stride alone) -- keep it in sync with whatever modes
  * tools/make_settings.py actually ships, by hand; the two are no longer
- * coupled by shared code now that registration itself is gone. */
+ * coupled by shared code now that registration itself is gone.
+ *
+ * bytesperpixel (issue #11, 8-bit CLUT): added alongside width/height so
+ * amirfb_capture_active_geometry can identify BOTH the active mode AND
+ * its pixel format from render-op stride alone, the same way it already
+ * identifies width alone -- distinct widths across every entry (the
+ * #38 invariant above) means stride/bytesperpixel==width is unambiguous
+ * per entry, no separate format parameter needed anywhere stride is
+ * derived from geometry. */
 struct amirfb_mode {
     UWORD width, height;
+    UBYTE bytesperpixel;
 };
 
 /* Single source of truth for a mode's PixelClock, read by the live
@@ -250,11 +259,47 @@ struct amirfb_mode {
  * static g_tile_hashes array, so they can't just be computed from this
  * table at runtime. */
 static const struct amirfb_mode g_modes[] = {
-    { 800,  600  }, /* unchanged from P1/P2 */
-    { 640,  480  },
-    { 1024, 768  },
+    { 800,  600,  2 }, /* unchanged from P1/P2 -- R5G6B5 */
+    { 640,  480,  2 },
+    { 1024, 768,  2 },
+    { 640,  512,  1 }, /* issue #11: 8-bit CLUT. Width deliberately >= 640:
+                        * found live that Workbench itself silently refuses
+                        * to reopen on anything narrower (its own minimum
+                        * size, 640x200, shown right in ScreenMode Prefs'
+                        * properties panel) and quietly falls back to the
+                        * previous mode -- an earlier 320x256 CLUT entry
+                        * "didn't activate" for exactly that reason, no P96
+                        * or driver involvement at all. Sharing width 640
+                        * with the 16-bit entry above is fine for
+                        * amirfb_capture_active_geometry (it matches on
+                        * stride, 640*1=640 vs 640*2=1280, unambiguous) but
+                        * is exactly why amirfb_bytesperpixel_for_mode keys
+                        * on the (width, height) PAIR, not width alone --
+                        * every entry here must stay pair-distinct. */
 };
 #define AMIRFB_NUM_MODES (sizeof(g_modes) / sizeof(g_modes[0]))
+
+/* issue #11: the active mode's bytesperpixel is now a real runtime
+ * property (1 for the CLUT mode, 2 for every R5G6B5 mode), not the old
+ * fixed AMIRFB_BYTESPERPIXEL constant -- but deriving it needs no new
+ * shared/racy state: the (width, height) pair from the one atomic
+ * g_amirfb_active_geometry read a caller already holds identifies the
+ * active g_modes[] entry uniquely (pairs must stay distinct across the
+ * table -- width ALONE no longer suffices, since the CLUT mode shares
+ * width 640 with a 16-bit mode; see g_modes' own comment). Exported
+ * (amirfb_card.h) so rfb_server.c can call it wherever it used to
+ * reference AMIRFB_BYTESPERPIXEL for a stride/size computation. Falls
+ * back to 2 (R5G6B5) for a pair that matches no known mode -- same as
+ * the geometry default before any hook has captured a real mode. */
+UBYTE amirfb_bytesperpixel_for_mode(UWORD width, UWORD height)
+{
+    size_t i;
+    for (i = 0; i < AMIRFB_NUM_MODES; i++) {
+        if (g_modes[i].width == width && g_modes[i].height == height)
+            return g_modes[i].bytesperpixel;
+    }
+    return 2;
+}
 
 /* ---- FindCard / InitCard ------------------------------------------------
  * Standard AmigaOS library calls: a6 = struct CardBase * (our library
@@ -408,12 +453,62 @@ static BOOL AmirfbSetSwitch(struct BoardInfo *bi __asm("a0"),
     return TRUE;
 }
 
-/* R5G6B5 has no palette; nothing to load. */
+/* issue #11: on a real board this loads bi->CLUT[start..start+count) into
+ * hardware DAC registers (confirmed against the real P96CardDevelop
+ * reference driver, CirrusGD5434.chip.asm -- purely a register-programming
+ * routine, zero RenderInfo/dirty-tracking interaction on real hardware).
+ * We have no DAC, but we DO need this event: it's the only signal a
+ * CLUT screen's palette has changed at all (see dirty_queue.h's own
+ * DIRTY_OP_PALETTE comment) -- P96 core never routes a palette-only
+ * change through FillRect/BlitRect/etc, so without this hook a colour
+ * change (colour cycling being the documented pathological case) would
+ * be completely invisible to the RFB side.
+ *
+ * Flattens bi->CLUT (struct CLUTEntry, boardinfo.h) into plain R,G,B
+ * UBYTE triples for AmirfbServerUpdateClut (rfb_server.h doesn't pull in
+ * the P96 SDK headers). `buf` is static, not a stack local, matching the
+ * established stack-overflow lesson from issue #30's amirfb_poll_cursor
+ * (this driver's card hooks run "sometimes at interrupt time" deep in
+ * whatever call chain triggered them, against the Amiga shell's ~4KB
+ * stack) -- 256*3=768 bytes here is smaller than that bug's ~3.3KB, but
+ * there's no reason to risk it again for a buffer with no need to be a
+ * local at all.
+ *
+ * Then pushes one full-screen DIRTY_OP_PALETTE record so the RFB server
+ * re-encodes from the shadow buffer against the now-current palette --
+ * per the issue's own framing, a palette-only change dirties the full
+ * screen (every CLUT pixel's apparent colour can change at once), not
+ * just the CLUT indices actually written by whatever drew them. */
 static void AmirfbSetColorArray(struct BoardInfo *bi __asm("a0"),
                                 UWORD start __asm("d0"),
                                 UWORD count __asm("d1"))
 {
-    (void)bi; (void)start; (void)count;
+    static UBYTE buf[AMIRFB_CLUT_ENTRIES * 3];
+    UWORD i, n;
+    ULONG geom;
+    dirty_rec rec;
+
+    if (start >= AMIRFB_CLUT_ENTRIES)
+        return;
+    n = count;
+    if ((ULONG)start + n > AMIRFB_CLUT_ENTRIES)
+        n = (UWORD)(AMIRFB_CLUT_ENTRIES - start);
+
+    for (i = 0; i < n; i++) {
+        buf[i * 3 + 0] = bi->CLUT[start + i].Red;
+        buf[i * 3 + 1] = bi->CLUT[start + i].Green;
+        buf[i * 3 + 2] = bi->CLUT[start + i].Blue;
+    }
+    AmirfbServerUpdateClut(start, n, buf);
+
+    geom = g_amirfb_active_geometry;
+    memset(&rec, 0, sizeof(rec));
+    rec.op = DIRTY_OP_PALETTE;
+    rec.x  = 0;
+    rec.y  = 0;
+    rec.w  = AMIRFB_GEOMETRY_WIDTH(geom);
+    rec.h  = AMIRFB_GEOMETRY_HEIGHT(geom);
+    AmirfbServerPushDirty(&rec);
 }
 
 /* No real RAMDAC to reconfigure. */
@@ -510,13 +605,17 @@ static UWORD AmirfbCalculateBytesPerRow(struct BoardInfo *bi __asm("a0"),
                                         struct ModeInfo *mi __asm("a1"),
                                         RGBFTYPE format __asm("d7"))
 {
-    (void)bi; (void)height_331; (void)format;
+    (void)bi; (void)height_331;
     if (g_amirfb_rtg_version >= AMIRFB_RTG_VERSION_CBPR_HAS_MODEINFO &&
         mi && mi->Width > 0 && mi->Width <= AMIRFB_MAX_WIDTH &&
         mi->Height > 0 && mi->Height <= AMIRFB_MAX_HEIGHT) {
         g_amirfb_active_geometry = AMIRFB_PACK_GEOMETRY(mi->Width, mi->Height);
     }
-    return (UWORD)(width * AMIRFB_BYTESPERPIXEL);
+    /* issue #11: unlike amirfb_capture_active_geometry (below), this
+     * vector DOES receive the real format directly (d7) -- no need to
+     * infer bytesperpixel from width here, just branch on it. RGBFB_CLUT
+     * is this board's only 1-byte/pixel format; anything else is R5G6B5. */
+    return (UWORD)(width * (format == RGBFB_CLUT ? 1 : AMIRFB_BYTESPERPIXEL));
 }
 
 /* No alignment requirement (BIF_NEEDSALIGNMENT is not set) -- identity. */
@@ -529,8 +628,11 @@ static APTR AmirfbCalculateMemory(struct BoardInfo *bi __asm("a0"),
     return memory;
 }
 
-/* Single-format board: nothing else to coexist with, so our one format is
- * always "compatible with itself". */
+/* issue #11: two formats now (R5G6B5, CLUT), but still no real hardware
+ * mode-mixing constraint (BIB_NOMEMORYMODEMIX isn't set) -- this is a
+ * plain software arena, any format's bytes coexist trivially in it, so
+ * every format we support is always "compatible", regardless of which
+ * one `format` asks about. */
 static ULONG AmirfbGetCompatibleFormats(struct BoardInfo *bi __asm("a0"),
                                         RGBFTYPE format __asm("d7"))
 {
@@ -693,20 +795,36 @@ static void AmirfbWaitBlitter(struct BoardInfo *bi __asm("a0"))
     (void)bi;
 }
 
-/* issue #33: kept consistent with WaitVerticalSync's story above -- since
- * we have no real two-phase hardware vblank signal, this reports the low
- * bit of the same g_amirfb_vsync_generation counter WaitVerticalSync
- * polls, flipping each time a real FramebufferUpdate ships, rather than
- * always FALSE (which claimed "never in vblank" regardless of what's
- * actually happening). Matches the real reference driver's own
- * GetVSyncState (CirrusGD5434.chip.asm), which also just reports current
- * raw hardware state and ignores its own `ExpectedState` parameter rather
- * than comparing against it. */
+/* issue #33 originally returned g_amirfb_vsync_generation's low bit here
+ * -- REVERTED (issue #11 live debugging, 2026-08-11): confirmed at the
+ * instruction level via Copperline's gdb stub that the P96 core busy-polls
+ * this vector in a tight loop on the CALLER's task (seen live: the
+ * Workbench task, pri 1, during a screen-mode switch -- jsr via
+ * BoardInfo's GetVSyncState slot / tst.w d0 / branch back), and that
+ * counter only ever advances when the RFB server task (pri 0) ships a
+ * frame. Caller at higher priority spinning on a bit only a
+ * lower-priority task can flip = a genuine priority-inversion livelock
+ * ("AmiRFB Server" sat ready-but-never-scheduled in the exec task list
+ * while Workbench span, machine-wide wedge). Intermittent by parity: only
+ * wedged when the generation happened to be odd at switch time -- which
+ * is why #33's own live test (timeout path, no switch) never caught it.
+ *
+ * Now: a value that self-progresses on every CALL, not on another task's
+ * progress -- any "wait for vsync"/"wait while vsync" poll loop
+ * terminates within two calls, from any context, with no cross-task
+ * dependency. A shared non-atomic toggle is fine: any interleaving of
+ * concurrent callers still progresses every caller's view. This drops
+ * the "GetVSyncState mirrors real update cadence" nicety from #33 --
+ * WaitVerticalSync (above) still provides the real pacing lever; this
+ * vector's only hard requirement turns out to be "never let a poll loop
+ * live-lock", which the counter's low bit violated by construction. */
 static BOOL AmirfbGetVSyncState(struct BoardInfo *bi __asm("a0"),
                                BOOL unused __asm("d0"))
 {
+    static BOOL toggle;
     (void)bi; (void)unused;
-    return (BOOL)(g_amirfb_vsync_generation & 1);
+    toggle = (BOOL)!toggle;
+    return toggle;
 }
 
 static ULONG AmirfbGetVBeamPos(struct BoardInfo *bi __asm("a0"))
@@ -846,15 +964,23 @@ static APTR AmirfbAllocCardMemAbs(struct BoardInfo *bi __asm("a0"),
  * signal for this board's architecture; not retried here. */
 static void amirfb_capture_active_geometry(struct BoardInfo *bi, struct RenderInfo *ri)
 {
-    UWORD width;
     size_t i;
 
     if (ri->Memory != (APTR)bi->MemoryBase || ri->BytesPerRow <= 0)
         return;
 
-    width = (UWORD)(ri->BytesPerRow / AMIRFB_BYTESPERPIXEL);
+    /* issue #11: RenderInfo carries no format field, only BytesPerRow --
+     * so unlike AmirfbCalculateBytesPerRow (which gets the real format
+     * directly), this has to identify BOTH the active width and its
+     * bytesperpixel from stride alone. Multiplying each candidate mode's
+     * own width*bytesperpixel and comparing against the real stride
+     * (rather than dividing stride by a fixed constant, which would
+     * silently compute half the real width for a 1-byte/pixel CLUT mode)
+     * is unambiguous because every g_modes[] entry has a distinct width
+     * (the #38 invariant) -- at most one entry's width*bytesperpixel can
+     * ever equal a given real stride. */
     for (i = 0; i < AMIRFB_NUM_MODES; i++) {
-        if (g_modes[i].width == width) {
+        if ((UWORD)(g_modes[i].width * g_modes[i].bytesperpixel) == ri->BytesPerRow) {
             g_amirfb_active_geometry =
                 AMIRFB_PACK_GEOMETRY(g_modes[i].width, g_modes[i].height);
             return;
@@ -916,6 +1042,20 @@ static void amirfb_poll_cursor(struct BoardInfo *bi)
         width > AMIRFB_CURSOR_MAX_WIDTH || height > AMIRFB_CURSOR_MAX_HEIGHT ||
         bi->MouseChunky == NULL || bi->MouseImageBuffer == NULL)
         return;
+
+    /* issue #11: on a CLUT screen the core renders bi->MouseImageBuffer in
+     * the SCREEN's own format -- 1-byte pen indices, not the R5G6B5 pixels
+     * the capture below assumes (SoftSpriteFlags now includes RGBFF_CLUT,
+     * see InitCard) -- reading it as UWORDs would capture garbage. Skip
+     * capture entirely on a CLUT screen: the client just keeps the last
+     * 16-bit-mode cursor shape (or none, early boot), a documented scope
+     * limitation of this increment rather than wrong colours. */
+    {
+        ULONG geom = g_amirfb_active_geometry;
+        if (amirfb_bytesperpixel_for_mode(AMIRFB_GEOMETRY_WIDTH(geom),
+                                          AMIRFB_GEOMETRY_HEIGHT(geom)) == 1)
+            return;
+    }
 
     memset(mask, 0, sizeof(mask));
     mask_row_bytes = ((size_t)width + 7) / 8;
@@ -1291,10 +1431,20 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
      * a nonzero placeholder in case an unset switch is read as
      * "no monitor attached". See docs/p1.2-mode-registration-findings.md. */
     bi->MoniSwitch            = 1;
-    bi->SoftSpriteFlags       = RGBFF_R5G6B5;
+    /* issue #11: must cover EVERY format the board can open a screen in,
+     * not just R5G6B5 -- found live: with this left R5G6B5-only while
+     * RGBFormats advertised CLUT, a ScreenMode "Use" of the 8-bit mode
+     * silently re-opened the previous 16-bit mode instead (P96 core
+     * treats a soft-sprite board's screen format as unusable when the
+     * soft sprite can't be rendered in it -- no error, just a fallback).
+     * Consequence for issue #30's cursor capture: on a CLUT screen the
+     * core renders bi->MouseImageBuffer in the SCREEN's format (1
+     * byte/pixel pen index), not R5G6B5 -- amirfb_poll_cursor handles
+     * that by skipping capture on CLUT screens (see its own comment). */
+    bi->SoftSpriteFlags       = RGBFF_R5G6B5 | RGBFF_CLUT;
     bi->ChipFlags             = 0;
     bi->CardFlags             = 0;
-    bi->RGBFormats            = RGBFF_R5G6B5;
+    bi->RGBFormats            = RGBFF_R5G6B5 | RGBFF_CLUT;
 
     for (i = 0; i < MAXMODES; i++) {
         bi->MaxHorValue[i]      = 0;
@@ -1314,6 +1464,23 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
     bi->MaxHorResolution[HICOLOR] = AMIRFB_MAX_WIDTH;
     bi->MaxVerResolution[HICOLOR] = AMIRFB_MAX_HEIGHT;
     bi->PixelClockCount[HICOLOR]  = 1;
+
+    /* issue #11: CHUNKY (settings.h's enum name for the 8-bit CLUT depth
+     * class -- confirmed live: left zeroed by the loop above, P96 core
+     * enumerated zero CLUT modes in ScreenMode Prefs at all, even though
+     * tools/make_settings.py's shipped Devs:Picasso96Settings correctly
+     * contained the RSHD/MIHD pair for it -- this ceiling being 0x0 reads
+     * as "this board supports no resolution whatsoever at this depth",
+     * filtering the mode out before the settings file is even consulted.
+     * Same +40/+28 nominal blanking-overhead reasoning as HICOLOR above;
+     * ceiling is the one CLUT mode's own dimensions (g_modes' 640x512),
+     * not AMIRFB_MAX_WIDTH/HEIGHT -- unlike HICOLOR, no CLUT mode is
+     * actually that large today. */
+    bi->MaxHorValue[CHUNKY]      = 640 + 40;
+    bi->MaxVerValue[CHUNKY]      = 512 + 28;
+    bi->MaxHorResolution[CHUNKY] = 640;
+    bi->MaxVerResolution[CHUNKY] = 512;
+    bi->PixelClockCount[CHUNKY]  = 1;
 
     /* Left unset, these default to 4096x4096 (p96-driver-development
      * skill, "Memory fields easy to under-specify") -- confirmed live

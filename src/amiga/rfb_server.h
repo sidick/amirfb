@@ -79,4 +79,22 @@ void AmirfbServerUpdateCursor(UWORD width, UWORD height,
  * that needs no Disable()/Enable(). */
 extern ULONG g_amirfb_vsync_generation;
 
+/* issue #11: the current CLUT-mode palette, pushed from AmirfbSetColorArray
+ * (amirfb_card.c) -- `rgb` is `count` R,G,B UBYTE triples (3*count bytes),
+ * copied from bi->CLUT[start..start+count) as-is (already plain 0-255 per
+ * channel, per boardinfo.h's struct CLUTEntry -- no bit-depth shifting
+ * needed, unlike a real hardware DAC). Plain UBYTE triples rather than
+ * struct CLUTEntry itself so this header doesn't need to pull in the P96
+ * SDK headers just for this one declaration.
+ *
+ * Copies under Disable()/Enable(), same rationale as AmirfbServerUpdateCursor
+ * above: SetColorArray is a card hook, callable from the rendering task's
+ * context including interrupt time. Unlike the cursor (which is POLLED
+ * opportunistically, no per-change callback), this fires on a genuine P96
+ * core event, so every call here really is a real change -- no memcmp
+ * gating needed on the producer side. */
+#define AMIRFB_CLUT_ENTRIES 256
+
+void AmirfbServerUpdateClut(UWORD start, UWORD count, const UBYTE *rgb);
+
 #endif /* AMIRFB_RFB_SERVER_H */

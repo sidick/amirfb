@@ -89,11 +89,21 @@ def anno(text):
 # (issue #51 was exactly that kind of drift). flags=0x18 (GMF_HPOLARITY|
 # GMF_VPOLARITY going by real captured files' bit pattern) is confirmed
 # live (issue #44) to render correctly, not a guess.
+#
+# depth (issue #11): each entry now carries its own bit depth, not a
+# hardcoded 16 for all of them -- the 640x512 entry is this driver's one
+# 8-bit CLUT mode (src/card/amirfb_card.c's g_modes[], kept in sync by
+# hand as ever; width deliberately >= 640 because Workbench refuses to
+# reopen on anything narrower than its own 640x200 minimum and silently
+# falls back to the previous mode -- found live, issue #11). DisplayID
+# base 0x60301000 continues the same 0x6000_1000/0x6010_1000/0x6020_1000
+# sequence above -- next unused slot, same convention.
 MODES = (
-    # (width, height, display_id)
-    (800, 600, 0x60001000),
-    (640, 480, 0x60101000),
-    (1024, 768, 0x60201000),
+    # (width, height, depth, display_id)
+    (800, 600, 16, 0x60001000),
+    (640, 480, 16, 0x60101000),
+    (1024, 768, 16, 0x60201000),
+    (640, 512, 8, 0x60301000),
 )
 
 
@@ -106,11 +116,11 @@ def build(board_name, monitor_name="AmiRFB", board_type=14):
                 name_field=monitor_name)
     body += bdnm(board_name)
 
-    for width, height, display_id in MODES:
+    for width, height, depth, display_id in MODES:
         body += rshd(display_id=display_id, width=width, height=height,
                     active=1, last_selected=2, flags=0x0002,
                     name=f"{board_name}:{width}x{height}")
-        body += mihd(width=width, height=height, depth=16, flags=0x18,
+        body += mihd(width=width, height=height, depth=depth, flags=0x18,
                     hor_total=width + 8, hor_blank=0, hor_sync_start=2,
                     hor_sync_size=2, ver_total=height + 8, ver_blank=0,
                     ver_sync_start=2, ver_sync_size=2,

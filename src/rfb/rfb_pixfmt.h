@@ -62,6 +62,24 @@ void rfb_pixfmt_pack_pixel(uint32_t v, const rfb_pixfmt *dst, uint8_t *o);
 void rfb_pixfmt_convert_row(const uint8_t *src, size_t npixels,
                             const rfb_pixfmt *dst, uint8_t *out);
 
+/* issue #11: convert one CLUT-indexed source pixel to an arbitrary
+ * client-negotiated true-colour format. `clut` is 256 R,G,B UBYTE
+ * triples (already plain 0-255/channel -- see rfb_server.h's own
+ * comment on AMIRFB_CLUT_ENTRIES), indexed by `index`. Always converts
+ * to the client's true-colour format, never emits RFB's own
+ * SetColourMapEntries message (a client that itself negotiated a
+ * colour-map pixel format -- true_colour == 0 -- is not supported here,
+ * same "not supported, convert to 0" convention as
+ * rfb_pixfmt_convert_pixel for that case): a real Amiga colour cycle can
+ * change what a given index displays as at any time, and re-deriving a
+ * fresh SetColourMapEntries payload (plus tracking whether the client's
+ * own map is still in sync) is meaningfully more machinery than this
+ * increment's scope -- always-true-colour is correct for every client
+ * regardless of what it declared, just not maximally bandwidth-efficient
+ * for one that would've accepted a colour-map format directly. */
+uint32_t rfb_pixfmt_convert_clut_pixel(uint8_t index, const uint8_t clut[][3],
+                                       const rfb_pixfmt *dst);
+
 /* ServerInit message (§7.3.2): width, height, server pixel format, name.
  * Writes into out (which must hold RFB_SERVER_INIT_FIXED_LEN + name_len)
  * and returns the total length. */

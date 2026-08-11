@@ -103,6 +103,26 @@ uint32_t rfb_pixfmt_convert_pixel(uint16_t src_r5g6b5, const rfb_pixfmt *dst)
     return (r << dst->red_shift) | (g << dst->green_shift) | (b << dst->blue_shift);
 }
 
+uint32_t rfb_pixfmt_convert_clut_pixel(uint8_t index, const uint8_t clut[][3],
+                                       const rfb_pixfmt *dst)
+{
+    uint32_t r8 = clut[index][0];
+    uint32_t g8 = clut[index][1];
+    uint32_t b8 = clut[index][2];
+    uint32_t r, g, b;
+
+    if (!dst->true_colour)
+        return 0;
+
+    /* Already 0..255/channel (unlike R5G6B5's 5/6/5-bit native maxes
+     * above), so scaling to the target's declared max is a plain /255. */
+    r = dst->red_max   ? (r8 * dst->red_max)   / 255 : 0;
+    g = dst->green_max ? (g8 * dst->green_max) / 255 : 0;
+    b = dst->blue_max  ? (b8 * dst->blue_max)  / 255 : 0;
+
+    return (r << dst->red_shift) | (g << dst->green_shift) | (b << dst->blue_shift);
+}
+
 void rfb_pixfmt_pack_pixel(uint32_t v, const rfb_pixfmt *dst, uint8_t *o)
 {
     switch (rfb_pixfmt_bytespp(dst)) {

@@ -313,6 +313,34 @@ void AmirfbServerUpdateCursor(UWORD width, UWORD height, WORD hotspot_x, WORD ho
     Enable();
 }
 
+/* issue #11: the current CLUT palette, one R,G,B UBYTE triple per index
+ * (0-255 each -- see rfb_server.h's own comment). g_amirfb_clut_generation
+ * mirrors the cursor/vsync generation-counter pattern already established
+ * here: bumped on every update so the send path (below) can tell "have I
+ * already encoded against the current palette" without re-copying/
+ * re-converting 256 entries speculatively on every single rect. */
+static UBYTE g_amirfb_clut[AMIRFB_CLUT_ENTRIES][3];
+static ULONG g_amirfb_clut_generation;
+
+void AmirfbServerUpdateClut(UWORD start, UWORD count, const UBYTE *rgb)
+{
+    UWORD i;
+
+    if (start >= AMIRFB_CLUT_ENTRIES)
+        return;
+    if ((ULONG)start + count > AMIRFB_CLUT_ENTRIES)
+        count = (UWORD)(AMIRFB_CLUT_ENTRIES - start);
+
+    Disable();
+    for (i = 0; i < count; i++) {
+        g_amirfb_clut[start + i][0] = rgb[i * 3 + 0];
+        g_amirfb_clut[start + i][1] = rgb[i * 3 + 1];
+        g_amirfb_clut[start + i][2] = rgb[i * 3 + 2];
+    }
+    g_amirfb_clut_generation++;
+    Enable();
+}
+
 /* Sends the current cursor shape as its own complete, one-rect
  * FramebufferUpdate message (same self-contained-message rationale as
  * amirfb_send_dirty_rec, issue #36) -- unsolicited, not gated on a
@@ -394,6 +422,60 @@ static void amirfb_send_cursor_rect(struct conn *c)
  * under the proposal's 4MB-fast-minimum floor. */
 #define AMIRFB_ROW_BATCH_BYTES 16384
 
+/* issue #11: CLUT-source path for amirfb_send_shadow_rect -- always a
+ * per-pixel palette-lookup conversion into the client's true-colour
+ * format (never raw passthrough, unlike the R5G6B5 case below: an index
+ * byte on the wire means nothing to a client without our exact current
+ * palette). Snapshots g_amirfb_clut once per rect, under Disable()/
+ * Enable() (it's card-hook-writable, same rationale as every other
+ * shared global here), rather than re-reading it per pixel -- keeps the
+ * whole rect internally consistent even if a colour cycle updates the
+ * palette mid-send, and is one cheap 768-byte copy either way. */
+static void amirfb_send_shadow_rect_clut(struct conn *c, uint16_t x, uint16_t y,
+                                         uint16_t w, uint16_t h)
+{
+    uint8_t hdr[RFB_RECT_HEADER_LEN];
+    static uint8_t clut_snapshot[AMIRFB_CLUT_ENTRIES][3];
+    static uint8_t batch_buf[AMIRFB_ROW_BATCH_BYTES];
+    size_t stride = (size_t)c->width;
+    const uint8_t *src = g_framebuffer + (size_t)y * stride + (size_t)x;
+    size_t bytespp = rfb_pixfmt_bytespp(&c->pixfmt);
+    size_t row_bytes = (size_t)w * bytespp;
+    uint16_t rows_per_batch = (uint16_t)(AMIRFB_ROW_BATCH_BYTES / row_bytes);
+    uint16_t row = 0;
+
+    if (rows_per_batch < 1)
+        rows_per_batch = 1;
+
+    Disable();
+    CopyMem(g_amirfb_clut, clut_snapshot, (ULONG)sizeof(clut_snapshot));
+    Enable();
+
+    if (sock_write(c, hdr, rfb_write_rect_header(hdr, x, y, w, h, RFB_ENC_RAW)) < 0)
+        return;
+
+    while (row < h) {
+        uint16_t n = (uint16_t)(h - row);
+        uint16_t i;
+        if (n > rows_per_batch)
+            n = rows_per_batch;
+        for (i = 0; i < n; i++) {
+            const uint8_t *src_row = src + (size_t)i * stride;
+            uint8_t *out_row = batch_buf + (size_t)i * row_bytes;
+            uint16_t col;
+            for (col = 0; col < w; col++) {
+                uint32_t v = rfb_pixfmt_convert_clut_pixel(src_row[col], clut_snapshot,
+                                                           &c->pixfmt);
+                rfb_pixfmt_pack_pixel(v, &c->pixfmt, out_row + (size_t)col * bytespp);
+            }
+        }
+        if (sock_write(c, batch_buf, (size_t)n * row_bytes) < 0)
+            return;
+        src += (size_t)n * stride;
+        row = (uint16_t)(row + n);
+    }
+}
+
 static void amirfb_send_shadow_rect(struct conn *c, uint16_t x, uint16_t y,
                                     uint16_t w, uint16_t h)
 {
@@ -409,10 +491,20 @@ static void amirfb_send_shadow_rect(struct conn *c, uint16_t x, uint16_t y,
      * whatever geometry the rect being sent (x/y/w/h, the caller's
      * parameters) was actually computed against, misaligning every row
      * read from g_framebuffer. c->width is always consistent with
-     * whatever's currently being sent, by construction. */
+     * whatever's currently being sent, by construction.
+     *
+     * issue #11: CLUT-format screens branch out to
+     * amirfb_send_shadow_rect_clut above instead -- a 1-byte/pixel index
+     * source has nothing in common with this function's R5G6B5-source
+     * logic below (no raw passthrough is ever possible for it). */
     size_t stride = (size_t)c->width * AMIRFB_BYTESPERPIXEL;
     const uint8_t *src = g_framebuffer + (size_t)y * stride + (size_t)x * AMIRFB_BYTESPERPIXEL;
     uint16_t row = 0;
+
+    if (amirfb_bytesperpixel_for_mode(c->width, c->height) == 1) {
+        amirfb_send_shadow_rect_clut(c, x, y, w, h);
+        return;
+    }
 
     if (sock_write(c, hdr, rfb_write_rect_header(hdr, x, y, w, h, RFB_ENC_RAW)) < 0)
         return;
@@ -549,7 +641,15 @@ static void amirfb_send_shadow_rect_hextile(struct conn *c, uint16_t x, uint16_t
 static void amirfb_send_content(struct conn *c, uint16_t x, uint16_t y,
                                 uint16_t w, uint16_t h)
 {
-    if (c->hextile_supported) {
+    /* issue #11: Hextile's tile snapshot/classification (rfb_encode.c's
+     * hex_encode_tile) hardcodes a 2-byte/pixel source read -- reading a
+     * 1-byte/pixel CLUT source through it would misalign every row and
+     * corrupt the stream. No CLUT-aware Hextile variant exists yet
+     * (documented scope limitation, not an oversight) -- CLUT screens
+     * always fall back to Raw, regardless of what the client advertised,
+     * same "unsupported encoding degrades to the always-correct re-encode
+     * path" shape as the RRE/CopyRect fallbacks in amirfb_send_dirty_rec. */
+    if (c->hextile_supported && amirfb_bytesperpixel_for_mode(c->width, c->height) != 1) {
         amirfb_send_shadow_rect_hextile(c, x, y, w, h);
         return;
     }
@@ -645,7 +745,7 @@ static int amirfb_handle_mode_switch(struct conn *c, rfb_session *sess)
         return 0;
 
     dirty_queue_init(&g_dirty_queue);
-    tile_hash_scan(g_framebuffer, (size_t)new_w * AMIRFB_BYTESPERPIXEL,
+    tile_hash_scan(g_framebuffer, (size_t)new_w * amirfb_bytesperpixel_for_mode(new_w, new_h),
                    new_w, new_h, g_tile_hashes, NULL, NULL);
 
     if (rfb_session_notify_resize(sess, new_w, new_h) < 0)
@@ -712,7 +812,16 @@ static void amirfb_send_dirty_rec(struct conn *c, const dirty_rec *r)
          * framebuffer regardless of which wire encoding describes them,
          * since RRE here is purely a synthesis shortcut (no pixel read),
          * not the only way to represent this rect. */
-        if (!c->rre_supported) {
+        /* issue #11: r->color is a native pixel value in whatever format
+         * was active when the FillRect happened -- for R5G6B5 that's a
+         * value rfb_pixfmt_convert_pixel understands directly, but for a
+         * CLUT screen it's really an 8-bit palette INDEX, not something
+         * that function's R5/G6/B5 bit-shifting can interpret at all.
+         * Rather than add a CLUT-aware RRE variant, just fall back to the
+         * always-correct shadow re-encode path (same shape as the
+         * !rre_supported case just below) -- RRE here was only ever a
+         * synthesis shortcut, never the sole way to represent this rect. */
+        if (!c->rre_supported || amirfb_bytesperpixel_for_mode(c->width, c->height) == 1) {
             amirfb_send_content(c, r->x, r->y, r->w, r->h);
             break;
         }
@@ -1459,7 +1568,7 @@ static int serve_connection(int fd)
         uint16_t init_h = AMIRFB_GEOMETRY_HEIGHT(init_geom);
 
         dirty_queue_init(&g_dirty_queue);
-        tile_hash_scan(g_framebuffer, (size_t)init_w * AMIRFB_BYTESPERPIXEL,
+        tile_hash_scan(g_framebuffer, (size_t)init_w * amirfb_bytesperpixel_for_mode(init_w, init_h),
                       init_w, init_h, g_tile_hashes, NULL, NULL);
         DateStamp(&last_tile_scan);
     }
@@ -1565,7 +1674,7 @@ static int serve_connection(int fd)
             struct DateStamp now;
             DateStamp(&now);
             if (datestamp_elapsed_ticks(&last_tile_scan, &now) >= AMIRFB_TILE_HASH_INTERVAL_TICKS) {
-                tile_hash_scan(g_framebuffer, (size_t)c.width * AMIRFB_BYTESPERPIXEL,
+                tile_hash_scan(g_framebuffer, (size_t)c.width * amirfb_bytesperpixel_for_mode(c.width, c.height),
                               c.width, c.height, g_tile_hashes,
                               amirfb_tile_changed, NULL);
                 last_tile_scan = now;

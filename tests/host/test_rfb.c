@@ -96,6 +96,28 @@ static void test_pixfmt_convert(void)
     }
 }
 
+static void test_clut_convert(void)
+{
+    rfb_pixfmt a8r8g8b8, clut8;
+    uint8_t clut[256][3];
+
+    memset(clut, 0, sizeof(clut));
+    clut[0][0] = 0;   clut[0][1] = 0;   clut[0][2] = 0;     /* index 0: black */
+    clut[1][0] = 255; clut[1][1] = 255; clut[1][2] = 255;   /* index 1: white */
+    clut[2][0] = 255; clut[2][1] = 0;   clut[2][2] = 0;     /* index 2: red */
+
+    rfb_pixfmt_a8r8g8b8(&a8r8g8b8);
+    CHECK(rfb_pixfmt_convert_clut_pixel(0, clut, &a8r8g8b8) == 0u);
+    CHECK(rfb_pixfmt_convert_clut_pixel(1, clut, &a8r8g8b8) == 0x00FFFFFFu);
+    CHECK(rfb_pixfmt_convert_clut_pixel(2, clut, &a8r8g8b8) == (255u << 16));
+
+    /* A client that itself negotiated a colour-map format (true_colour==0)
+     * is unsupported (issue #11's own scoping) -- same "convert to 0"
+     * convention as rfb_pixfmt_convert_pixel for that case. */
+    rfb_pixfmt_clut8(&clut8);
+    CHECK(rfb_pixfmt_convert_clut_pixel(1, clut, &clut8) == 0u);
+}
+
 static void test_server_init(void)
 {
     rfb_pixfmt pf;
@@ -279,6 +301,7 @@ int main(void)
     test_wire_helpers();
     test_pixfmt_serialise();
     test_pixfmt_convert();
+    test_clut_convert();
     test_server_init();
     test_raw_encode();
     test_copyrect_and_update_header();
