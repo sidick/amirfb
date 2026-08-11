@@ -67,4 +67,16 @@ void AmirfbServerUpdateCursor(UWORD width, UWORD height,
                               WORD hotspot_x, WORD hotspot_y,
                               const UBYTE *mask, const UWORD *pixels);
 
+/* issue #33: bumped once per real FramebufferUpdate the server task ships
+ * to the connected client (amirfb_try_send_update, rfb_server.c) --
+ * AmirfbWaitVerticalSync (amirfb_card.c) polls this to pace
+ * double-buffering applications to our real update cadence instead of a
+ * fictional fixed refresh rate, per the BoardInfo spec's own
+ * "best-effort, no real vblank" wording for a board with no CRTC. Flows
+ * the opposite direction from every other cross-task global here (server
+ * task is the sole writer; an arbitrary caller task on the WaitVerticalSync
+ * side is the reader) -- see its own definition in rfb_server.c for why
+ * that needs no Disable()/Enable(). */
+extern ULONG g_amirfb_vsync_generation;
+
 #endif /* AMIRFB_RFB_SERVER_H */

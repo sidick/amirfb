@@ -103,6 +103,23 @@ static dirty_queue g_dirty_queue;
 static struct Task *g_server_task;
 static LONG g_dirty_signal_num = -1;   /* AllocSignal() result; -1 = none allocated */
 
+/* issue #33: bumped once per real FramebufferUpdate this task actually
+ * ships to the connected client (amirfb_try_send_update, below) -- a
+ * cursor-only send doesn't count, only actual framebuffer content
+ * (a full frame or a drained batch of dirty rects). AmirfbWaitVerticalSync
+ * (amirfb_card.c) polls this to pace double-buffering applications to our
+ * real "can we actually get a frame out over the wire" cadence, per the
+ * BoardInfo spec's own "best-effort, no real vblank" wording for a board
+ * with no CRTC, instead of a fictional fixed refresh rate.
+ *
+ * No Disable()/Enable() here, unlike every other cross-task global in
+ * this file: this one flows the OPPOSITE direction (this task is the
+ * sole writer, an arbitrary caller task on the other side is the sole
+ * reader), so there's no concurrent-writer race to guard against -- only
+ * a reader needing an atomic snapshot, which a naturally-aligned ULONG
+ * load/store already gives for free on 68020 without any lock. */
+ULONG g_amirfb_vsync_generation;
+
 void AmirfbServerPushDirty(const dirty_rec *rec)
 {
     /* issue #53: the periodic tile-hash scan (amirfb_tile_changed, below)
@@ -575,6 +592,7 @@ static void amirfb_send_full_frame(struct conn *c)
 {
     amirfb_send_content(c, 0, 0, c->width, c->height);
     amirfb_maybe_send_cursor(c);
+    g_amirfb_vsync_generation++;
 }
 
 /* Detects and handles an Amiga screen-mode switch happening mid-connection
@@ -806,6 +824,10 @@ static void amirfb_try_send_update(struct conn *c)
         size_t i;
         for (i = 0; i < n; i++)
             amirfb_send_dirty_rec(c, &recs[i]);
+        /* issue #33: one bump per drained batch, not per rect -- this is a
+         * pacing signal for "did a real update cycle just complete", not a
+         * count of how many rects it contained. */
+        g_amirfb_vsync_generation++;
     }
     c->pending_request = 0;
 }

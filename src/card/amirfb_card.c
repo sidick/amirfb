@@ -585,12 +585,50 @@ static void AmirfbSetReadPlane(struct BoardInfo *bi __asm("a0"),
     (void)bi; (void)plane;
 }
 
-/* No real vblank to wait for (BIF_VBLANKINTERRUPT is not set) -- return
- * immediately rather than hang a caller expecting a wait. */
+/* issue #33: frame-pacing lever, not a nuisance stub. BIF_VBLANKINTERRUPT
+ * is not set (no real CRTC/vblank), and the BoardInfo spec's own wording
+ * for that case is "delay the CPU on a best-effort basis" -- so instead
+ * of returning immediately (the old behaviour, which let double-buffering
+ * apps spin against a fictional 60Hz with no real throttle at all), this
+ * blocks the caller until the RFB server task actually ships a real
+ * FramebufferUpdate (g_amirfb_vsync_generation, rfb_server.h) or a bounded
+ * timeout floor elapses -- so a client-less/idle board never stalls a
+ * renderer indefinitely (e.g. no VNC client connected at all).
+ *
+ * Safe to call Delay() here (an ordinary blocking dos.library call, task
+ * context only): unlike the render vectors (FillRect/BlitRect/etc, which
+ * this driver's own docs/CLAUDE.md note can run "sometimes at interrupt
+ * time" under Intuition/Layers locks), WaitVerticalSync exists precisely
+ * so an application task can block waiting on a real hardware event --
+ * the real reference driver's own implementation (P96CardDevelop's
+ * CirrusGD5434.chip.asm) is a bounded busy-poll of a hardware status
+ * register from ordinary task context, never interrupt time; no
+ * responsible caller would invoke a "wait for vblank" primitive from
+ * inside an interrupt handler, since that would stall the entire system.
+ *
+ * The real driver's `wait` (d0) parameter distinguishes waiting for the
+ * start vs. the end of a hardware vblank pulse -- a distinction that has
+ * no meaning here (we have no two-phase hardware signal to wait on
+ * either side of), so it's ignored: every call just waits for the next
+ * real update-or-timeout, regardless of `wait`'s value. */
+#define AMIRFB_VSYNC_TIMEOUT_TICKS 25   /* ~500ms best-effort floor */
+
 static void AmirfbWaitVerticalSync(struct BoardInfo *bi __asm("a0"),
                                    BOOL wait __asm("d0"))
 {
+    ULONG start_gen;
+    LONG ticks_waited = 0;
+
     (void)bi; (void)wait;
+
+    if (!DOSBase)
+        return;
+
+    start_gen = g_amirfb_vsync_generation;
+    while (g_amirfb_vsync_generation == start_gen && ticks_waited < AMIRFB_VSYNC_TIMEOUT_TICKS) {
+        Delay(1);
+        ticks_waited++;
+    }
 }
 
 /* We do not provide a board interrupt. */
@@ -607,11 +645,20 @@ static void AmirfbWaitBlitter(struct BoardInfo *bi __asm("a0"))
     (void)bi;
 }
 
+/* issue #33: kept consistent with WaitVerticalSync's story above -- since
+ * we have no real two-phase hardware vblank signal, this reports the low
+ * bit of the same g_amirfb_vsync_generation counter WaitVerticalSync
+ * polls, flipping each time a real FramebufferUpdate ships, rather than
+ * always FALSE (which claimed "never in vblank" regardless of what's
+ * actually happening). Matches the real reference driver's own
+ * GetVSyncState (CirrusGD5434.chip.asm), which also just reports current
+ * raw hardware state and ignores its own `ExpectedState` parameter rather
+ * than comparing against it. */
 static BOOL AmirfbGetVSyncState(struct BoardInfo *bi __asm("a0"),
                                BOOL unused __asm("d0"))
 {
     (void)bi; (void)unused;
-    return FALSE;
+    return (BOOL)(g_amirfb_vsync_generation & 1);
 }
 
 static ULONG AmirfbGetVBeamPos(struct BoardInfo *bi __asm("a0"))
