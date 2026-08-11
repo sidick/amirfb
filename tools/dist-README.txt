@@ -140,6 +140,15 @@ Connect
   Known rough edges in this build:
   - 18 fixed modes only (the resolutions above, each at 16-bit and
     8-bit) -- no free mode negotiation yet.
+  - AutoScroll (ScreenMode Prefs' "virtual desktop bigger than the
+    screen, panned as the mouse hits the edge") is deliberately NOT
+    supported -- since you can already pick from 18 modes/depths, or
+    add your own to Picasso96Settings, a virtual desktop wouldn't add
+    anything this board needs. On a licensed iComp P96 install the
+    oversized screen simply refuses to open; on the free release
+    (which can't refuse it) the driver instead serves the whole
+    virtual desktop width at once, unscrolled. Leave AutoScroll
+    unchecked in ScreenMode Prefs.
   - On the 8-bit screen, the mouse pointer shown over VNC doesn't
     update its shape/colours (it keeps whatever was last captured on a
     16-bit screen); everything else works, including palette changes.
