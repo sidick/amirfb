@@ -146,7 +146,14 @@ if __name__ == "__main__":
     if len(sys.argv) < 2:
         raise SystemExit(__doc__)
     out_path = sys.argv[1]
-    board_name = sys.argv[2] if len(sys.argv) > 2 else "uaegfx"
+    # board_name is only the DISPLAYED board/mode name (BDNM + the
+    # "<name>:800x600" RSHD strings ScreenMode shows) -- NOT the
+    # masquerade, which is board_type=14 (BT_uaegfx) in build(). So it can
+    # be our own brand rather than "uaegfx": P96 matches the settings file
+    # to the board by type, not name (the driver's own bi->BoardName is
+    # "amirfb.card" and already differs). Same freedom MNT uses shipping
+    # BT_uaegfx boards named "ZZ9000".
+    board_name = sys.argv[2] if len(sys.argv) > 2 else "AmiRFB"
     data = build(board_name)
     with open(out_path, "wb") as f:
         f.write(data)

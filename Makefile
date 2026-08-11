@@ -140,7 +140,7 @@ test-lha: card-docker
 	mkdir -p $(DIST_DIR)
 	cp $(BUILD)/amirfb.card $(DIST_DIR)/amirfb.card
 	cp tools/screenmode-amirfb-800x600-16bit.prefs $(DIST_DIR)/ScreenMode.prefs
-	python3 tools/make_settings.py $(DIST_DIR)/Picasso96Settings uaegfx
+	python3 tools/make_settings.py $(DIST_DIR)/Picasso96Settings AmiRFB
 	cp tools/dist-README.txt $(DIST_DIR)/README.txt
 	cp tools/install-amirfb-test.script $(DIST_DIR)/Install
 	python3 tools/make_monitor_info.py $(DIST_DIR)/AmiRFBMon.info

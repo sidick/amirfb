@@ -68,8 +68,8 @@ Install
      a reboot to be picked up -- just dropping the files in isn't enough.
   5. After rebooting, open Workbench's own Prefs/ScreenMode. You
      should see 18 new mode entries from this driver (the resolutions
-     listed above, each in 16-bit and 8-bit -- board name is "uaegfx",
-     this driver's compatibility identity, not "amirfb.card"). The
+     listed above, each in 16-bit and 8-bit, listed as "AmiRFB:800x600"
+     etc). The
      8-bit variants redraw roughly twice as fast (half the bytes per
      pixel) at the cost of a 256-colour palette -- worth trying on
      slower machines/links; the smaller native-geometry modes
