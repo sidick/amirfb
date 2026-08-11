@@ -9,11 +9,15 @@ is NOT a polished release (no installer, no icons, no docs bundle).
 
 What's in this archive
 -----------------------
-  amirfb.card        The driver itself.
-  ScreenMode.prefs   A known-good ScreenMode prefs file that makes
-                      Workbench boot straight onto the driver's
-                      800x600/16-bit mode. Optional -- see step 3.
-  README.txt         This file.
+  amirfb.card          The driver itself.
+  Picasso96Settings    Tells Picasso96 about this board's supported
+                        modes (800x600, 640x480, 1024x768, all 16-bit).
+                        Required -- without it the driver still runs,
+                        but no usable resolution is offered at all.
+  ScreenMode.prefs     A known-good ScreenMode prefs file that makes
+                        Workbench boot straight onto the driver's
+                        800x600/16-bit mode. Optional -- see step 4.
+  README.txt           This file.
 
 Prerequisites (assumed already set up on your end)
 ---------------------------------------------------
@@ -29,26 +33,33 @@ Prerequisites (assumed already set up on your end)
 Install
 -------
   1. Copy amirfb.card to Libs:Picasso96/
-  2. Reboot. P96 scans Libs:Picasso96/ for card drivers at boot, so a
+  2. Copy Picasso96Settings to Devs:Picasso96Settings (if you already
+     have a Devs:Picasso96Settings from another board, don't overwrite
+     it blindly -- ask, since merging two boards' settings by hand
+     isn't documented here yet).
+  3. Reboot. P96 scans Libs:Picasso96/ for card drivers at boot, so a
      newly-copied .card file needs a reboot to be picked up -- just
      dropping the file in isn't enough on its own.
-  3. After rebooting, open Workbench's own Prefs/ScreenMode. You
-     should see a new mode entry from this driver (looks like
-     "amirfb : 800x600 16 bit colors" or similar -- board name is
-     "amirfb.card"). Select it and click:
+  4. After rebooting, open Workbench's own Prefs/ScreenMode. You
+     should see three new mode entries from this driver (800x600,
+     640x480, 1024x768, all 16-bit -- board name is "uaegfx", this
+     driver's compatibility identity, not "amirfb.card"). Select the
+     one you want and click:
        - Use   to switch to it live, for that session only (easiest
                 way to try it out -- reboot or pick your old mode to
                 go back to normal).
        - Save  to make Workbench boot directly onto it every time from
                 then on (this is what the included ScreenMode.prefs
-                does too -- see below). Only do this once you're happy
-                things work, since it changes your default boot screen.
+                does too, for 800x600 specifically -- see below). Only
+                do this once you're happy things work, since it
+                changes your default boot screen.
 
-  Alternative to step 3's "Save": if you'd rather not drive the Prefs
-  editor yourself, just copy the included ScreenMode.prefs to
-  ENVARC:Sys/ScreenMode.prefs and reboot -- same effect, pre-made.
-  To undo it, delete that file (from another disk / the CLI if the
-  machine won't boot interactively for some reason) and reboot again.
+  Alternative to step 4's "Save" (800x600 only): if you'd rather not
+  drive the Prefs editor yourself, just copy the included
+  ScreenMode.prefs to ENVARC:Sys/ScreenMode.prefs and reboot -- same
+  effect, pre-made. To undo it, delete that file (from another disk /
+  the CLI if the machine won't boot interactively for some reason) and
+  reboot again.
 
 Connect
 -------
@@ -57,11 +68,11 @@ Connect
   a network you trust.
 
   Known rough edges in this build:
-  - No mouse pointer graphic is drawn over VNC yet -- the cursor moves
-    correctly, you just won't see an arrow for it (this is a known,
-    open issue).
-  - Fixed at 800x600, 16-bit colour only -- no mode list/negotiation
-    yet.
+  - A placeholder mouse pointer is drawn over VNC (a fixed arrow
+    shape) -- it's not yet the real, currently-configured Amiga
+    pointer.
+  - Three modes only (800x600/640x480/1024x768, 16-bit colour) -- no
+    free mode negotiation yet.
   - TigerVNC on macOS Retina displays has a known client-side scaling
     bug (unrelated to this driver -- github.com/TigerVNC/tigervnc,
     issue #805) that can make the picture look oddly anchored/sized;

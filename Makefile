@@ -136,9 +136,11 @@ test-lha: card-docker
 	mkdir -p $(DIST_DIR)
 	cp $(BUILD)/amirfb.card $(DIST_DIR)/amirfb.card
 	cp tools/screenmode-amirfb-800x600-16bit.prefs $(DIST_DIR)/ScreenMode.prefs
+	python3 tools/make_settings.py $(DIST_DIR)/Picasso96Settings uaegfx
 	cp tools/dist-README.txt $(DIST_DIR)/README.txt
 	tools/amigacc bash -c "cd $(BUILD) && lha a -q2 AmiRFB-test.lha \
-		AmiRFB-test/amirfb.card AmiRFB-test/ScreenMode.prefs AmiRFB-test/README.txt"
+		AmiRFB-test/amirfb.card AmiRFB-test/ScreenMode.prefs \
+		AmiRFB-test/Picasso96Settings AmiRFB-test/README.txt"
 	@echo "Wrote $(DIST_LHA)"
 
 clean:

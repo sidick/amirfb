@@ -78,6 +78,18 @@
  * Phase 1's "a VNC client shows real rendered content" goal is now fully
  * demonstrated end-to-end. Remaining Phase 1 work is P1.4 (formalize the
  * amiberry test harness), not anything in this file.
+ *
+ * SUPERSEDED (issue #44, 2026-08-11): the bi->ResolutionsList approach
+ * this whole section describes got a mode enumerable and openable, but
+ * issue #28 later found live that it never gets the actual
+ * SetGC/SetPanning/pixel-clock activation vectors to fire -- only a mode
+ * sourced from Devs:Picasso96Settings does, confirmed authoritative
+ * against the real iComp reference driver (zero ResolutionsList
+ * references anywhere in it). AmirfbRegisterResolution() and
+ * AmirfbRegisterOneResolution() are gone; see the "Resolution table"
+ * comment further down (near g_modes[]) for the current mechanism. Left
+ * this whole history in place rather than rewriting it, since it's a
+ * real record of what was tried and why, not just now-wrong advice.
  */
 
 #include <exec/types.h>
@@ -185,54 +197,48 @@ static const char LibIdString[] = AMIRFB_VERSTRING "\r\n";
 #define LIBVERSION  0
 #define LIBREVISION 1
 
-/* ---- Resolution registration --------------------------------------------
- * A card driver populates bi->ResolutionsList itself (settings.h documents
- * struct LibResolution as "only used within rtg.library"); the core does
- * NOT synthesise resolutions from capability fields alone -- see the
- * verification note atop this file. Confirmed against Amiberry's own
- * working uaegfx driver (src/osdep/picasso96.cpp addmode()/FillBoardInfo()),
- * whose exact working values we reuse below for the timing placeholders
- * (we have no real CRTC, so these are deliberately not invented VESA-style
- * numbers): HorTotal/VerTotal = dimension+8, trivial 2-pixel sync/8-pixel
- * blank, Clock/ClockDivide=98/14, PixelClock = width*height*60.
+/* ---- Resolution table (width -> height lookup only, issue #44) ---------
+ * SUPERSEDED (issue #44, 2026-08-11): this driver used to build its own
+ * struct LibResolution/ModeInfo pairs and AddTail() them onto
+ * bi->ResolutionsList here (issue #29's approach, itself built on
+ * settings.h's "only used within rtg.library" comment -- see this file's
+ * top-of-file history comment for that whole earlier investigation).
+ * That got a mode enumerable and openable, but issue #28 later found
+ * live that a ResolutionsList-registered mode NEVER gets the
+ * SetGC/SetPanning/pixel-clock activation vector group to actually fire
+ * -- only a mode sourced from Devs:Picasso96Settings does. Confirmed
+ * authoritative: the official iComp P96CardDevelop SDK's own real,
+ * shipped reference driver (PiccoloSD64.card.asm) has zero references to
+ * ResolutionsList or AttachSettings anywhere -- resolution/mode
+ * provisioning is entirely Devs:Picasso96Settings' job, never a card
+ * driver's. Confirmed live (issue #44) that a plain, statically-shipped
+ * settings file (no GUI, no AttachSettings CLI needed -- tools/
+ * make_settings.py) is sufficient, matching real precedent (MNT
+ * Research's ZZ9000/VA2000 drivers both ship exactly this in their
+ * installers, under the same BT_uaegfx masquerade this driver uses).
+ * Also confirmed live: a settings-file entry reusing the same DisplayID
+ * base as an old ResolutionsList registration hangs boot at an
+ * unrenderable P96 error requester -- do not reintroduce
+ * AmirfbRegisterResolution() and a shipped settings file covering the
+ * same modes at the same time.
  *
- * DisplayID is entirely ours to choose (unlike the old auto-placeholder,
- * where the core picked one itself) -- 0x6000_1000 is just an unclaimed
- * block distinct from native (0x0000), this VM's Altais board (0x0002),
- * and Amiberry's own uaegfx scheme (0x5000+).
- *
- * Multiple resolutions (issue #29): each mode needs its own DisplayID
- * base, spaced 0x100000 apart -- P96 derives the *final* per-format ID
- * by OR'ing format bits on top of whatever base we supply (observed
- * live: 0x60001000 -> 0x60001102 for this exact HICOLOR mode,
- * docs/p1.4-workbench-on-board.md). An earlier attempt spaced bases only
- * 0x1000 apart and hit a real, live, reproducible "Initialisation of a
- * DisplayID failed" P96 requester (two of our own three modes colliding
- * on the SAME final ID) -- confirmed via ~/src/amiberry's own uaegfx
- * driver (src/osdep/picasso96.cpp): AssignModeID() spaces per-resolution
- * IDs by 0x10000, and addmode() spaces per-display IDs by 0x100000,
- * both far wider than 0x1000 -- our 0x1000 spacing sat squarely inside
- * whatever bit range P96's own format-bit derivation touches. 0x100000
- * matches uaegfx's own widest observed convention. 800x600 keeps its
- * original 0x60001000 base unchanged -- tools/screenmode-amirfb-800x600-
- * 16bit.prefs, the real tested auto-boot template already in this repo,
- * has that exact derived ID (0x60001102) saved into it from an earlier
- * session; reassigning the base would silently break that file. */
+ * g_modes[] survives purely as amirfb_capture_active_geometry()'s
+ * width->height lookup table (issue #38: every entry needs a distinct
+ * width, since that function identifies the active mode from render-op
+ * stride alone) -- keep it in sync with whatever modes
+ * tools/make_settings.py actually ships, by hand; the two are no longer
+ * coupled by shared code now that registration itself is gone. */
 struct amirfb_mode {
     UWORD width, height;
-    ULONG display_id;
-    const char *name;
-    char p96id_suffix;
 };
 
-/* Single source of truth for a mode's PixelClock -- used both at
- * registration time (AmirfbRegisterOneResolution, below) and by the live
- * AmirfbResolvePixelClock/AmirfbGetPixelClock vectors. These used to
- * disagree (issue #51): registration computed this correctly per-mode,
- * but the live vectors stamped the same hardcoded 800x600-era constant
- * into every mode regardless -- harmless only because those vectors
- * were dead until #28's masquerade+settings-attachment fix made the
- * whole timing-vector group actually fire. */
+/* Single source of truth for a mode's PixelClock, read by the live
+ * AmirfbResolvePixelClock/AmirfbGetPixelClock vectors (also mirrored in
+ * tools/make_settings.py's own MIHD pixel-clock values -- keep the two
+ * in sync by hand, same as g_modes[] above). Used to also double as the
+ * registration-time PixelClock before issue #44 removed registration;
+ * kept exactly as-is (issue #51 already fixed a real mismatch here) since
+ * the live vectors still need it. */
 #define AMIRFB_MODE_PIXELCLOCK(w, h) ((ULONG)(w) * (ULONG)(h) * 60)
 
 /* Adding/enlarging a mode? AMIRFB_MAX_WIDTH/HEIGHT (amirfb_card.h) must
@@ -241,102 +247,11 @@ struct amirfb_mode {
  * static g_tile_hashes array, so they can't just be computed from this
  * table at runtime. */
 static const struct amirfb_mode g_modes[] = {
-    { 800,  600,  0x60001000UL, "amirfb:800x600",  '0' }, /* unchanged from P1/P2 */
-    { 640,  480,  0x60101000UL, "amirfb:640x480",  '1' },
-    { 1024, 768,  0x60201000UL, "amirfb:1024x768", '2' },
+    { 800,  600  }, /* unchanged from P1/P2 */
+    { 640,  480  },
+    { 1024, 768  },
 };
 #define AMIRFB_NUM_MODES (sizeof(g_modes) / sizeof(g_modes[0]))
-
-static BOOL AmirfbRegisterOneResolution(struct BoardInfo *bi, const struct amirfb_mode *mode)
-{
-    struct LibResolution *res;
-    struct ModeInfo *mi;
-    int i;
-
-    res = (struct LibResolution *)AllocMem(sizeof(struct LibResolution),
-                                           MEMF_PUBLIC | MEMF_CLEAR);
-    mi  = (struct ModeInfo *)AllocMem(sizeof(struct ModeInfo),
-                                      MEMF_PUBLIC | MEMF_CLEAR);
-    if (!res || !mi) {
-        if (res) FreeMem(res, sizeof(struct LibResolution));
-        if (mi)  FreeMem(mi, sizeof(struct ModeInfo));
-        KPrintF((CONST_STRPTR)"amirfb: AmirfbRegisterOneResolution: AllocMem failed (%s)\n",
-                (ULONG)mode->name);
-        return FALSE;
-    }
-
-    mi->Active       = 1;
-    mi->Width        = mode->width;
-    mi->Height       = mode->height;
-    mi->Depth        = 16;
-    mi->Flags        = 0;
-    mi->HorTotal     = (UWORD)(mode->width + 8);
-    mi->HorBlankSize = 8;
-    mi->HorSyncStart = 2;
-    mi->HorSyncSize  = 2;
-    mi->VerTotal     = (UWORD)(mode->height + 8);
-    mi->VerBlankSize = 8;
-    mi->VerSyncStart = 2;
-    mi->VerSyncSize  = 2;
-    mi->pll1.Clock       = 98;
-    mi->pll2.ClockDivide = 14;
-    mi->PixelClock   = AMIRFB_MODE_PIXELCLOCK(mode->width, mode->height);
-
-    res->P96ID[0] = 'A'; res->P96ID[1] = 'R'; res->P96ID[2] = 'F';
-    res->P96ID[3] = 'B'; res->P96ID[4] = '-'; res->P96ID[5] = mode->p96id_suffix;
-    for (i = 0; mode->name[i] && i < MAXRESOLUTIONNAMELENGTH - 1; i++)
-        res->Name[i] = mode->name[i];
-    res->Name[i] = '\0';
-
-    res->DisplayID      = mode->display_id;
-    res->Width          = mode->width;
-    res->Height         = mode->height;
-    res->Flags          = P96F_PUBLIC;
-    res->Modes[HICOLOR] = mi;
-    res->BoardInfo      = bi;
-
-    AddTail((struct List *)&bi->ResolutionsList, (struct Node *)res);
-    return TRUE;
-}
-
-/* Enforces the invariant amirfb_capture_active_geometry() depends on
- * (issue #38): every registered mode must have a distinct width, since
- * that function identifies the active mode by looking up render-op
- * stride/width alone (no reliable height signal exists on this
- * rtg.library build -- SetGC and CalculateBytesPerRow's ModeInfo both
- * proved unreliable, see the comments at those vectors and issue #20).
- * A silent width collision would make that lookup pick the wrong
- * height and reintroduce exactly the stride-mismatch corruption it was
- * built to fix. Refusing (KPrintF + skip) the second colliding mode
- * rather than crashing/asserting keeps InitCard's existing
- * degrade-not-fail policy: losing one mode is recoverable, corrupting
- * every connected client's frame is not. */
-static BOOL AmirfbRegisterResolution(struct BoardInfo *bi)
-{
-    size_t i, j;
-    BOOL any_ok = FALSE;
-
-    for (i = 0; i < AMIRFB_NUM_MODES; i++) {
-        BOOL width_collision = FALSE;
-
-        for (j = 0; j < i; j++) {
-            if (g_modes[j].width == g_modes[i].width) {
-                width_collision = TRUE;
-                break;
-            }
-        }
-        if (width_collision) {
-            KPrintF((CONST_STRPTR)"amirfb: AmirfbRegisterResolution: skipping %s -- "
-                    "width %ld duplicates an earlier mode (active-mode "
-                    "detection keys on width alone, see issue #38)\n",
-                    (ULONG)g_modes[i].name, (LONG)g_modes[i].width);
-            continue;
-        }
-
-        any_ok |= AmirfbRegisterOneResolution(bi, &g_modes[i]);
-    }
-    return any_ok;
-}
 
 /* ---- FindCard / InitCard ------------------------------------------------
  * Standard AmigaOS library calls: a6 = struct CardBase * (our library
@@ -744,10 +659,12 @@ static APTR AmirfbAllocCardMemAbs(struct BoardInfo *bi __asm("a0"),
  * unreliable "this mode is now active" signals. What every render op
  * against our board's real framebuffer DOES reliably carry is
  * ri->BytesPerRow -- the actual, current stride P96 is using right now,
- * already trusted for reads elsewhere in this driver. Since every
- * registered mode has a distinct width (enforced at registration time by
- * AmirfbRegisterResolution, issue #38 -- not just a comment on g_modes),
- * width alone identifies which one is active -- no externally-supplied
+ * already trusted for reads elsewhere in this driver. Since every entry
+ * in g_modes[] has a distinct width by construction (issue #38 -- not
+ * just a comment, an invariant this lookup depends on; issue #44 removed
+ * the runtime registration loop that used to enforce it, so keep new
+ * entries width-distinct by hand), width alone identifies which one is
+ * active -- no externally-supplied
  * height needed, just a lookup in our own table. Called from every render
  * vector below (FillRect/BlitRect directly; the rest via
  * amirfb_push_generic_dirty) so whichever one fires first after a
@@ -1211,13 +1128,13 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
      * solved by tile-hashing (Phase 3), not by hooking more render
      * vectors by hand. */
 
-    /* Without this, the board initialises but advertises no usable mode
-     * (ModeList/p96AllocModeListTags show nothing) -- see the
-     * verification note atop this file. A failed allocation here is not
-     * fatal to the board existing, just to it being useful; degrade
-     * rather than fail InitCard outright. */
-    if (!AmirfbRegisterResolution(bi))
-        KPrintF((CONST_STRPTR)"amirfb: InitCard: no usable mode registered\n");
+    /* No bi->ResolutionsList registration here (issue #44 -- see the
+     * "Resolution table" comment above): a shipped Devs:Picasso96Settings
+     * (tools/make_settings.py) is what actually provides a usable,
+     * activation-capable mode now, and that's the installer's job, not
+     * InitCard's. Without one, the board initialises and still serves its
+     * default RFB geometry, but only the core's own auto-placeholder mode
+     * is enumerable in ModeList/p96AllocModeListTags. */
 
     /* P1.3: spawn the RFB server process (docs/proposal.md "Execution
      * model" -- card hooks/InitCard never touch the network themselves;

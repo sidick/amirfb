@@ -21,7 +21,7 @@
 #include <proto/dos.h>
 #include <dos/dos.h>
 #include <proto/intuition.h>
-#include <proto/picasso96.h>
+#include <proto/Picasso96.h>
 #include <intuition/screens.h>
 #include <stdio.h>
 #include <stdlib.h>

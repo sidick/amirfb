@@ -18,7 +18,7 @@
 #include <proto/dos.h>
 #include <proto/graphics.h>
 #include <proto/intuition.h>
-#include <proto/picasso96.h>
+#include <proto/Picasso96.h>
 #include <graphics/displayinfo.h>
 #include <intuition/screens.h>
 #include <stdio.h>
