@@ -24,13 +24,11 @@
  * captured a real active mode, and (b) the arena-size worst-case
  * assertion below (2 bytes/pixel is still the largest of the two).
  * Everywhere a stride/size genuinely depends on the CURRENTLY ACTIVE
- * mode must go through amirfb_bytesperpixel_for_mode() instead --
- * see its own comment in amirfb_card.c for why that needs no new
- * shared/racy state, and why it keys on the (width, height) pair
- * rather than width alone. */
+ * mode must read AMIRFB_GEOMETRY_BPP from the same packed
+ * g_amirfb_active_geometry word it read width/height from (below) --
+ * every resolution now exists at BOTH depths, so bytesperpixel is not
+ * derivable from geometry dimensions at all any more. */
 #define AMIRFB_BYTESPERPIXEL     2
-
-UBYTE amirfb_bytesperpixel_for_mode(UWORD width, UWORD height);
 
 /* The largest width/height across g_modes (amirfb_card.c) -- must be kept
  * in sync with that table by hand (update both together), since these
@@ -63,15 +61,30 @@ UBYTE amirfb_bytesperpixel_for_mode(UWORD width, UWORD height);
  * "Hextile out of bounds" (issue #28) -- intermittently, since it only
  * manifests if a reader's two-word read lands in the exact gap between
  * the writer's two stores. ALWAYS go through
- * AMIRFB_PACK_GEOMETRY/AMIRFB_GEOMETRY_WIDTH/AMIRFB_GEOMETRY_HEIGHT --
- * reading width and height as two separate expressions (even back to
- * back) reintroduces exactly this bug. Defined in amirfb_card.c. */
+ * AMIRFB_PACK_GEOMETRY/AMIRFB_GEOMETRY_WIDTH/AMIRFB_GEOMETRY_HEIGHT/
+ * AMIRFB_GEOMETRY_BPP -- reading the fields as separate expressions
+ * (even back to back) reintroduces exactly this bug. Defined in
+ * amirfb_card.c.
+ *
+ * issue #11 follow-up (every resolution at both depths): the active
+ * mode's bytesperpixel now ALSO lives in this same packed word -- bit 15
+ * of the height halfword (set == 1-byte CLUT, clear == 2-byte R5G6B5).
+ * It can't be derived from (width, height) any more, since the same
+ * resolution exists at both depths, and it has to change atomically WITH
+ * the geometry for exactly the same torn-read reason as width/height
+ * themselves (a reader pairing a new width with a stale bpp would compute
+ * a bogus stride). Heights max out at AMIRFB_MAX_HEIGHT (768), well
+ * under the 15 bits this leaves them. */
 extern ULONG g_amirfb_active_geometry;
 
-#define AMIRFB_PACK_GEOMETRY(w, h) \
-    (((ULONG)(UWORD)(w) << 16) | (ULONG)(UWORD)(h))
+#define AMIRFB_GEOMETRY_CLUT_BIT 0x8000u
+
+#define AMIRFB_PACK_GEOMETRY(w, h, bpp) \
+    (((ULONG)(UWORD)(w) << 16) | (ULONG)(UWORD)(h) | \
+     ((bpp) == 1 ? (ULONG)AMIRFB_GEOMETRY_CLUT_BIT : 0))
 #define AMIRFB_GEOMETRY_WIDTH(g)  ((UWORD)((g) >> 16))
-#define AMIRFB_GEOMETRY_HEIGHT(g) ((UWORD)((g) & 0xFFFFu))
+#define AMIRFB_GEOMETRY_HEIGHT(g) ((UWORD)((g) & 0x7FFFu))
+#define AMIRFB_GEOMETRY_BPP(g)    (((g) & AMIRFB_GEOMETRY_CLUT_BIT) ? 1 : 2)
 
 /* Total VRAM declared to P96 (bi->MemorySize) -- deliberately larger than
  * even the largest registered mode's exact framebuffer (1024x768x2 =

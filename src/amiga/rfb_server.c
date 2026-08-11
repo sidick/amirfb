@@ -228,6 +228,12 @@ struct conn {
                                * loop iteration against the live
                                * g_amirfb_active_geometry global to detect
                                * a mid-connection mode switch. */
+    uint8_t native_bpp;       /* the announced mode's framebuffer
+                               * bytes/pixel (1 = 8-bit CLUT, 2 = R5G6B5),
+                               * captured from the same packed geometry
+                               * read as width/height (issue #11: the same
+                               * resolution exists at both depths, so this
+                               * is not derivable from dimensions). */
 };
 
 static int sock_write(void *ctx, const uint8_t *buf, size_t len)
@@ -501,7 +507,7 @@ static void amirfb_send_shadow_rect(struct conn *c, uint16_t x, uint16_t y,
     const uint8_t *src = g_framebuffer + (size_t)y * stride + (size_t)x * AMIRFB_BYTESPERPIXEL;
     uint16_t row = 0;
 
-    if (amirfb_bytesperpixel_for_mode(c->width, c->height) == 1) {
+    if (c->native_bpp == 1) {
         amirfb_send_shadow_rect_clut(c, x, y, w, h);
         return;
     }
@@ -649,7 +655,7 @@ static void amirfb_send_content(struct conn *c, uint16_t x, uint16_t y,
      * always fall back to Raw, regardless of what the client advertised,
      * same "unsupported encoding degrades to the always-correct re-encode
      * path" shape as the RRE/CopyRect fallbacks in amirfb_send_dirty_rec. */
-    if (c->hextile_supported && amirfb_bytesperpixel_for_mode(c->width, c->height) != 1) {
+    if (c->hextile_supported && c->native_bpp != 1) {
         amirfb_send_shadow_rect_hextile(c, x, y, w, h);
         return;
     }
@@ -740,19 +746,26 @@ static int amirfb_handle_mode_switch(struct conn *c, rfb_session *sess)
     ULONG geom = g_amirfb_active_geometry;
     uint16_t new_w = AMIRFB_GEOMETRY_WIDTH(geom);
     uint16_t new_h = AMIRFB_GEOMETRY_HEIGHT(geom);
+    uint8_t new_bpp = (uint8_t)AMIRFB_GEOMETRY_BPP(geom);
 
-    if (new_w == c->width && new_h == c->height)
+    /* bpp compared too (issue #11 follow-up): the same resolution now
+     * exists at both depths, so an 800x600 16-bit -> 800x600 8-bit
+     * switch changes ONLY the format -- dimensions alone would miss it,
+     * leaving this connection re-encoding 1-byte pen indices as if they
+     * were 2-byte R5G6B5 (or vice versa). */
+    if (new_w == c->width && new_h == c->height && new_bpp == c->native_bpp)
         return 0;
 
     dirty_queue_init(&g_dirty_queue);
-    tile_hash_scan(g_framebuffer, (size_t)new_w * amirfb_bytesperpixel_for_mode(new_w, new_h),
+    tile_hash_scan(g_framebuffer, (size_t)new_w * new_bpp,
                    new_w, new_h, g_tile_hashes, NULL, NULL);
 
     if (rfb_session_notify_resize(sess, new_w, new_h) < 0)
         return -1;
 
-    c->width  = new_w;
-    c->height = new_h;
+    c->width      = new_w;
+    c->height     = new_h;
+    c->native_bpp = new_bpp;
     amirfb_send_full_frame(c);
     c->pending_request      = 0;
     c->pending_incremental  = 0;
@@ -821,7 +834,7 @@ static void amirfb_send_dirty_rec(struct conn *c, const dirty_rec *r)
          * always-correct shadow re-encode path (same shape as the
          * !rre_supported case just below) -- RRE here was only ever a
          * synthesis shortcut, never the sole way to represent this rect. */
-        if (!c->rre_supported || amirfb_bytesperpixel_for_mode(c->width, c->height) == 1) {
+        if (!c->rre_supported || c->native_bpp == 1) {
             amirfb_send_content(c, r->x, r->y, r->w, r->h);
             break;
         }
@@ -1537,8 +1550,9 @@ static int serve_connection(int fd)
     c.hextile_supported    = 0;
     c.rre_supported        = 0;
     c.copyrect_supported   = 0;
-    c.width  = AMIRFB_GEOMETRY_WIDTH(init_geom);
-    c.height = AMIRFB_GEOMETRY_HEIGHT(init_geom);
+    c.width      = AMIRFB_GEOMETRY_WIDTH(init_geom);
+    c.height     = AMIRFB_GEOMETRY_HEIGHT(init_geom);
+    c.native_bpp = (uint8_t)AMIRFB_GEOMETRY_BPP(init_geom);
     rfb_pixfmt_r5g6b5(&c.pixfmt);
     if (rfb_session_start(&sess, &cfg, &ops, &c) < 0) {
         KPrintF((CONST_STRPTR)"amirfb: serve_connection: rfb_session_start failed, fd=%ld\n",
@@ -1568,7 +1582,7 @@ static int serve_connection(int fd)
         uint16_t init_h = AMIRFB_GEOMETRY_HEIGHT(init_geom);
 
         dirty_queue_init(&g_dirty_queue);
-        tile_hash_scan(g_framebuffer, (size_t)init_w * amirfb_bytesperpixel_for_mode(init_w, init_h),
+        tile_hash_scan(g_framebuffer, (size_t)init_w * AMIRFB_GEOMETRY_BPP(init_geom),
                       init_w, init_h, g_tile_hashes, NULL, NULL);
         DateStamp(&last_tile_scan);
     }
@@ -1674,7 +1688,7 @@ static int serve_connection(int fd)
             struct DateStamp now;
             DateStamp(&now);
             if (datestamp_elapsed_ticks(&last_tile_scan, &now) >= AMIRFB_TILE_HASH_INTERVAL_TICKS) {
-                tile_hash_scan(g_framebuffer, (size_t)c.width * amirfb_bytesperpixel_for_mode(c.width, c.height),
+                tile_hash_scan(g_framebuffer, (size_t)c.width * c.native_bpp,
                               c.width, c.height, g_tile_hashes,
                               amirfb_tile_changed, NULL);
                 last_tile_scan = now;

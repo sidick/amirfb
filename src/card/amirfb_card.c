@@ -171,7 +171,7 @@ char g_amirfb_password[AMIRFB_PASSWORD_MAXLEN + 1];
  * captured a real activation (see amirfb_card.h -- packed, not two
  * separate UWORDs, so every update is a single atomic store). */
 ULONG g_amirfb_active_geometry =
-    AMIRFB_PACK_GEOMETRY(AMIRFB_DEFAULT_WIDTH, AMIRFB_DEFAULT_HEIGHT);
+    AMIRFB_PACK_GEOMETRY(AMIRFB_DEFAULT_WIDTH, AMIRFB_DEFAULT_HEIGHT, 2);
 
 /* rtg.library's lib_Version, captured in InitCard (0 until then / if not
  * found). Some BoardInfo vector *parameters* only exist from specific P96
@@ -226,19 +226,15 @@ static const char LibIdString[] = AMIRFB_VERSTRING "\r\n";
  * same modes at the same time.
  *
  * g_modes[] survives purely as amirfb_capture_active_geometry()'s
- * width->height lookup table (issue #38: every entry needs a distinct
- * width, since that function identifies the active mode from render-op
- * stride alone) -- keep it in sync with whatever modes
+ * stride->mode lookup table -- keep it in sync with whatever modes
  * tools/make_settings.py actually ships, by hand; the two are no longer
  * coupled by shared code now that registration itself is gone.
  *
  * bytesperpixel (issue #11, 8-bit CLUT): added alongside width/height so
- * amirfb_capture_active_geometry can identify BOTH the active mode AND
- * its pixel format from render-op stride alone, the same way it already
- * identifies width alone -- distinct widths across every entry (the
- * #38 invariant above) means stride/bytesperpixel==width is unambiguous
- * per entry, no separate format parameter needed anywhere stride is
- * derived from geometry. */
+ * amirfb_capture_active_geometry can identify the active mode AND its
+ * pixel format from render-op stride alone. The distinctness invariant
+ * (originally issue #38's "distinct widths") is now on STRIDE
+ * (width*bytesperpixel) -- see the table's own comment below. */
 struct amirfb_mode {
     UWORD width, height;
     UBYTE bytesperpixel;
@@ -258,48 +254,37 @@ struct amirfb_mode {
  * constants for InitCard's capability ceiling and the RFB server's
  * static g_tile_hashes array, so they can't just be computed from this
  * table at runtime. */
+/* Every resolution at BOTH depths (issue #11 follow-up, per Simon:
+ * "some people will want higher res 8 bit screens for speed") -- one
+ * 16-bit and one 8-bit CLUT entry per geometry. Strides
+ * (width*bytesperpixel: 1600/1280/2048 vs 800/640/1024) are all
+ * distinct across the whole table, which is what keeps
+ * amirfb_capture_active_geometry's stride-only matching unambiguous;
+ * verify that property by hand when adding entries. Note (width,
+ * height) alone no longer identifies a mode -- which is exactly why
+ * bytesperpixel travels inside the packed g_amirfb_active_geometry
+ * word now (AMIRFB_GEOMETRY_BPP, amirfb_card.h) instead of being
+ * looked up from dimensions.
+ *
+ * A CLUT screen must still be >= 640 wide to be Workbench-usable:
+ * found live that Workbench silently refuses to reopen on anything
+ * narrower than its own 640x200 minimum (shown right in ScreenMode
+ * Prefs' properties panel) and quietly falls back to the previous
+ * mode -- an early 320x256 CLUT entry "didn't activate" for exactly
+ * that reason, no P96 or driver involvement at all. All three shipped
+ * geometries clear that bar. */
 static const struct amirfb_mode g_modes[] = {
     { 800,  600,  2 }, /* unchanged from P1/P2 -- R5G6B5 */
     { 640,  480,  2 },
     { 1024, 768,  2 },
-    { 640,  512,  1 }, /* issue #11: 8-bit CLUT. Width deliberately >= 640:
-                        * found live that Workbench itself silently refuses
-                        * to reopen on anything narrower (its own minimum
-                        * size, 640x200, shown right in ScreenMode Prefs'
-                        * properties panel) and quietly falls back to the
-                        * previous mode -- an earlier 320x256 CLUT entry
-                        * "didn't activate" for exactly that reason, no P96
-                        * or driver involvement at all. Sharing width 640
-                        * with the 16-bit entry above is fine for
-                        * amirfb_capture_active_geometry (it matches on
-                        * stride, 640*1=640 vs 640*2=1280, unambiguous) but
-                        * is exactly why amirfb_bytesperpixel_for_mode keys
-                        * on the (width, height) PAIR, not width alone --
-                        * every entry here must stay pair-distinct. */
+    { 960,  540,  2 }, /* quarter-1080p: scales cleanly 2x to 1920x1080 in
+                        * any client-side scaler (Simon's suggestion) */
+    { 800,  600,  1 }, /* issue #11: 8-bit CLUT */
+    { 640,  480,  1 },
+    { 1024, 768,  1 },
+    { 960,  540,  1 },
 };
 #define AMIRFB_NUM_MODES (sizeof(g_modes) / sizeof(g_modes[0]))
-
-/* issue #11: the active mode's bytesperpixel is now a real runtime
- * property (1 for the CLUT mode, 2 for every R5G6B5 mode), not the old
- * fixed AMIRFB_BYTESPERPIXEL constant -- but deriving it needs no new
- * shared/racy state: the (width, height) pair from the one atomic
- * g_amirfb_active_geometry read a caller already holds identifies the
- * active g_modes[] entry uniquely (pairs must stay distinct across the
- * table -- width ALONE no longer suffices, since the CLUT mode shares
- * width 640 with a 16-bit mode; see g_modes' own comment). Exported
- * (amirfb_card.h) so rfb_server.c can call it wherever it used to
- * reference AMIRFB_BYTESPERPIXEL for a stride/size computation. Falls
- * back to 2 (R5G6B5) for a pair that matches no known mode -- same as
- * the geometry default before any hook has captured a real mode. */
-UBYTE amirfb_bytesperpixel_for_mode(UWORD width, UWORD height)
-{
-    size_t i;
-    for (i = 0; i < AMIRFB_NUM_MODES; i++) {
-        if (g_modes[i].width == width && g_modes[i].height == height)
-            return g_modes[i].bytesperpixel;
-    }
-    return 2;
-}
 
 /* ---- FindCard / InitCard ------------------------------------------------
  * Standard AmigaOS library calls: a6 = struct CardBase * (our library
@@ -549,7 +534,11 @@ static void AmirfbSetGC(struct BoardInfo *bi __asm("a0"),
     (void)bi; (void)border;
     if (mi && mi->Width > 0 && mi->Width <= AMIRFB_MAX_WIDTH &&
         mi->Height > 0 && mi->Height <= AMIRFB_MAX_HEIGHT) {
-        g_amirfb_active_geometry = AMIRFB_PACK_GEOMETRY(mi->Width, mi->Height);
+        /* mi->Depth distinguishes the CLUT variant of a resolution from
+         * its 16-bit twin (issue #11 follow-up: every geometry exists at
+         * both depths now, so dimensions alone can't). */
+        g_amirfb_active_geometry =
+            AMIRFB_PACK_GEOMETRY(mi->Width, mi->Height, mi->Depth <= 8 ? 1 : 2);
     }
 }
 
@@ -606,15 +595,18 @@ static UWORD AmirfbCalculateBytesPerRow(struct BoardInfo *bi __asm("a0"),
                                         RGBFTYPE format __asm("d7"))
 {
     (void)bi; (void)height_331;
+    /* issue #11: unlike amirfb_capture_active_geometry (below), this
+     * vector DOES receive the real format directly (d7) -- RGBFB_CLUT is
+     * this board's only 1-byte/pixel format; anything else is R5G6B5.
+     * That same knowledge feeds the bpp bit of the opportunistic
+     * geometry capture here too, not just the return value. */
     if (g_amirfb_rtg_version >= AMIRFB_RTG_VERSION_CBPR_HAS_MODEINFO &&
         mi && mi->Width > 0 && mi->Width <= AMIRFB_MAX_WIDTH &&
         mi->Height > 0 && mi->Height <= AMIRFB_MAX_HEIGHT) {
-        g_amirfb_active_geometry = AMIRFB_PACK_GEOMETRY(mi->Width, mi->Height);
+        g_amirfb_active_geometry =
+            AMIRFB_PACK_GEOMETRY(mi->Width, mi->Height,
+                                 format == RGBFB_CLUT ? 1 : 2);
     }
-    /* issue #11: unlike amirfb_capture_active_geometry (below), this
-     * vector DOES receive the real format directly (d7) -- no need to
-     * infer bytesperpixel from width here, just branch on it. RGBFB_CLUT
-     * is this board's only 1-byte/pixel format; anything else is R5G6B5. */
     return (UWORD)(width * (format == RGBFB_CLUT ? 1 : AMIRFB_BYTESPERPIXEL));
 }
 
@@ -971,18 +963,21 @@ static void amirfb_capture_active_geometry(struct BoardInfo *bi, struct RenderIn
 
     /* issue #11: RenderInfo carries no format field, only BytesPerRow --
      * so unlike AmirfbCalculateBytesPerRow (which gets the real format
-     * directly), this has to identify BOTH the active width and its
+     * directly), this has to identify BOTH the active mode AND its
      * bytesperpixel from stride alone. Multiplying each candidate mode's
      * own width*bytesperpixel and comparing against the real stride
      * (rather than dividing stride by a fixed constant, which would
      * silently compute half the real width for a 1-byte/pixel CLUT mode)
-     * is unambiguous because every g_modes[] entry has a distinct width
-     * (the #38 invariant) -- at most one entry's width*bytesperpixel can
-     * ever equal a given real stride. */
+     * is unambiguous because every g_modes[] entry has a distinct STRIDE
+     * (the table's own documented invariant, successor to #38's
+     * distinct-widths rule) -- at most one entry's width*bytesperpixel
+     * can ever equal a given real stride, even with the same geometry
+     * present at both depths. */
     for (i = 0; i < AMIRFB_NUM_MODES; i++) {
         if ((UWORD)(g_modes[i].width * g_modes[i].bytesperpixel) == ri->BytesPerRow) {
             g_amirfb_active_geometry =
-                AMIRFB_PACK_GEOMETRY(g_modes[i].width, g_modes[i].height);
+                AMIRFB_PACK_GEOMETRY(g_modes[i].width, g_modes[i].height,
+                                     g_modes[i].bytesperpixel);
             return;
         }
     }
@@ -1050,12 +1045,8 @@ static void amirfb_poll_cursor(struct BoardInfo *bi)
      * capture entirely on a CLUT screen: the client just keeps the last
      * 16-bit-mode cursor shape (or none, early boot), a documented scope
      * limitation of this increment rather than wrong colours. */
-    {
-        ULONG geom = g_amirfb_active_geometry;
-        if (amirfb_bytesperpixel_for_mode(AMIRFB_GEOMETRY_WIDTH(geom),
-                                          AMIRFB_GEOMETRY_HEIGHT(geom)) == 1)
-            return;
-    }
+    if (AMIRFB_GEOMETRY_BPP(g_amirfb_active_geometry) == 1)
+        return;
 
     memset(mask, 0, sizeof(mask));
     mask_row_bytes = ((size_t)width + 7) / 8;
@@ -1473,13 +1464,12 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
      * as "this board supports no resolution whatsoever at this depth",
      * filtering the mode out before the settings file is even consulted.
      * Same +40/+28 nominal blanking-overhead reasoning as HICOLOR above;
-     * ceiling is the one CLUT mode's own dimensions (g_modes' 640x512),
-     * not AMIRFB_MAX_WIDTH/HEIGHT -- unlike HICOLOR, no CLUT mode is
-     * actually that large today. */
-    bi->MaxHorValue[CHUNKY]      = 640 + 40;
-    bi->MaxVerValue[CHUNKY]      = 512 + 28;
-    bi->MaxHorResolution[CHUNKY] = 640;
-    bi->MaxVerResolution[CHUNKY] = 512;
+     * same ceiling too, now that every resolution exists at both depths
+     * (issue #11 follow-up). */
+    bi->MaxHorValue[CHUNKY]      = AMIRFB_MAX_WIDTH + 40;
+    bi->MaxVerValue[CHUNKY]      = AMIRFB_MAX_HEIGHT + 28;
+    bi->MaxHorResolution[CHUNKY] = AMIRFB_MAX_WIDTH;
+    bi->MaxVerResolution[CHUNKY] = AMIRFB_MAX_HEIGHT;
     bi->PixelClockCount[CHUNKY]  = 1;
 
     /* Left unset, these default to 4096x4096 (p96-driver-development

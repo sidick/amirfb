@@ -90,20 +90,23 @@ def anno(text):
 # GMF_VPOLARITY going by real captured files' bit pattern) is confirmed
 # live (issue #44) to render correctly, not a guess.
 #
-# depth (issue #11): each entry now carries its own bit depth, not a
-# hardcoded 16 for all of them -- the 640x512 entry is this driver's one
-# 8-bit CLUT mode (src/card/amirfb_card.c's g_modes[], kept in sync by
-# hand as ever; width deliberately >= 640 because Workbench refuses to
-# reopen on anything narrower than its own 640x200 minimum and silently
-# falls back to the previous mode -- found live, issue #11). DisplayID
-# base 0x60301000 continues the same 0x6000_1000/0x6010_1000/0x6020_1000
-# sequence above -- next unused slot, same convention.
+# depths (issue #11 follow-up, per Simon: higher-res 8-bit screens for
+# speed): every resolution ships BOTH an 8-bit CLUT and a 16-bit MIHD
+# under its one RSHD -- the multi-depth-per-resolution layout real
+# Picasso96Mode-written files use; ScreenMode Prefs then exposes the
+# depth via its Colors slider rather than as separate list entries.
+# 960x540 is quarter-1080p (Simon's suggestion): unusual on its own,
+# but scales cleanly 2x to 1920x1080 in any client-side scaler.
+# Keep in sync with src/card/amirfb_card.c's g_modes[] by hand, and
+# keep every (width * depth-bytes) stride distinct across the whole
+# table -- amirfb_capture_active_geometry identifies the active mode
+# from render-op stride alone.
 MODES = (
-    # (width, height, depth, display_id)
-    (800, 600, 16, 0x60001000),
-    (640, 480, 16, 0x60101000),
-    (1024, 768, 16, 0x60201000),
-    (640, 512, 8, 0x60301000),
+    # (width, height, depths, display_id)
+    (800, 600, (8, 16), 0x60001000),
+    (640, 480, (8, 16), 0x60101000),
+    (1024, 768, (8, 16), 0x60201000),
+    (960, 540, (8, 16), 0x60301000),
 )
 
 
@@ -116,15 +119,16 @@ def build(board_name, monitor_name="AmiRFB", board_type=14):
                 name_field=monitor_name)
     body += bdnm(board_name)
 
-    for width, height, depth, display_id in MODES:
+    for width, height, depths, display_id in MODES:
         body += rshd(display_id=display_id, width=width, height=height,
                     active=1, last_selected=2, flags=0x0002,
                     name=f"{board_name}:{width}x{height}")
-        body += mihd(width=width, height=height, depth=depth, flags=0x18,
-                    hor_total=width + 8, hor_blank=0, hor_sync_start=2,
-                    hor_sync_size=2, ver_total=height + 8, ver_blank=0,
-                    ver_sync_start=2, ver_sync_size=2,
-                    pixel_clock=width * height * 60, pll1=0, pll2=1)
+        for depth in depths:
+            body += mihd(width=width, height=height, depth=depth, flags=0x18,
+                        hor_total=width + 8, hor_blank=0, hor_sync_start=2,
+                        hor_sync_size=2, ver_total=height + 8, ver_blank=0,
+                        ver_sync_start=2, ver_sync_size=2,
+                        pixel_clock=width * height * 60, pll1=0, pll2=1)
 
     return b"FORM" + struct.pack(">I", len(body)) + body
 
