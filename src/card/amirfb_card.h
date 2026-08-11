@@ -66,10 +66,28 @@ extern ULONG g_amirfb_active_geometry;
  * zero slack left P96's bitmap allocator no room for its own bookkeeping,
  * so it silently fell back to allocating screen bitmaps from system RAM
  * instead of our board (p96GetBitMapAttr(P96BMA_ISONBOARD) read 0) -- see
- * docs/p1.4-workbench-on-board.md. Budget-driven arena sizing (rather
- * than this fixed 2MB covering every mode we register) is Phase 3,
- * issue #12 -- not this pass. */
-#define AMIRFB_ARENA_SIZE ((ULONG)2 * 1024 * 1024)
+ * docs/p1.4-workbench-on-board.md.
+ *
+ * Budget-driven arena sizing (issue #12): FindCard reads ENV:AmiRFB/MAXMEM
+ * (whole KB, GetVar/GVF_GLOBAL_ONLY -- same ENV:/ENVARC: convention as
+ * ~/src/amiauth/src/amiga/prefs.c) and uses that as bi->MemorySize instead
+ * of a fixed constant, clamped to [AMIRFB_ARENA_MIN_SIZE,
+ * AMIRFB_ARENA_MAX_SIZE]. Unconfigured default: 1/4 of the largest free
+ * fast-RAM block (AvailMem(MEMF_FAST|MEMF_LARGEST)), same clamp. No prefs
+ * editor exists yet to set this graphically (Phase 4, issue #18) -- for
+ * now, `Echo <KB> >ENVARC:AmiRFB/MAXMEM` (a plain one-line text file,
+ * confirmed live: FindCard's GetVar(GVF_GLOBAL_ONLY) reads it correctly
+ * even though it runs before Startup-Sequence's own `Assign ENV: RAM:ENV`
+ * -- ENVARC: itself is already a live assign that early, independent of
+ * that later ENV:/RAM:ENV wiring) from the Shell, taking effect on the
+ * next boot -- FindCard runs long before anything could hot-apply a
+ * change. MAXDEPTH (also issue #12's original
+ * scope) is NOT implemented: this driver has exactly one depth (R5G6B5)
+ * today, so there is nothing yet for a depth cap to filter -- blocked on
+ * #11 (8-bit CLUT) or a 24/32-bit increment existing first. */
+#define AMIRFB_ARENA_MIN_SIZE ((ULONG)2 * 1024 * 1024)   /* today's old fixed size */
+#define AMIRFB_ARENA_MAX_SIZE ((ULONG)32 * 1024 * 1024)  /* generous, not a real limit */
+#define AMIRFB_ARENA_DEFAULT_FRACTION 4                  /* 1/4 of largest free block */
 
 /* VNC Authentication password (issue #14), read from the monitor icon's
  * PASSWORD= tooltype by InitCard; empty means "not configured" (RFB

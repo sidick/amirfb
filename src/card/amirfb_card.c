@@ -66,10 +66,12 @@
  * actually on our board (p96GetBitMapAttr(P96BMA_ISONBOARD) read 0,
  * pixel address outside our arena entirely) -- P96's bitmap allocator
  * had zero slack in a MemorySize sized to exactly one framebuffer and
- * silently fell back to system RAM. AMIRFB_ARENA_SIZE is now a real 2MB
- * (matching the proposal's own MAXMEM example for this resolution/depth),
- * decoupled from AMIRFB_FRAMEBUFFER_SIZE (the exact bytes the RFB server
- * sends). Verified live end-to-end: real graphics (p96RectFill colour
+ * silently fell back to system RAM. The arena is now a real 2MB minimum
+ * (matching the proposal's own MAXMEM example for this resolution/depth;
+ * budget-driven beyond that minimum is issue #12, see
+ * AMIRFB_ARENA_MIN_SIZE in amirfb_card.h), decoupled from
+ * AMIRFB_FRAMEBUFFER_SIZE (the exact bytes the RFB server sends).
+ * Verified live end-to-end: real graphics (p96RectFill colour
  * bands) drawn into a screen on our board's actual VRAM, read back
  * byte-exact over a live RFB connection -- ISONBOARD=1, BOARDMEMBASE ==
  * bi->MemoryBase exactly (the single bitmap lands at arena offset 0, no
@@ -102,6 +104,7 @@
 #include <dos/dos.h>
 #include <dos/dosextens.h>
 #include <dos/dostags.h>
+#include <dos/var.h>
 #include <clib/debug_protos.h>
 
 #include <string.h>
@@ -258,10 +261,70 @@ static const struct amirfb_mode g_modes[] = {
  * base). Unlike the BoardInfo vectors below, these DO get a valid a6.
  */
 
+/* ENV:AmiRFB/MAXMEM, whole KB, decimal only -- deliberately minimal (no
+ * sign, no suffix letters like "M"/"K") since this is meant to be
+ * machine-written by a future prefs editor (issue #18) as much as
+ * hand-typed; a fixed, unambiguous format is easier for both. Returns 0
+ * (caller's cue to fall back to the default) on anything not a plain
+ * non-empty run of digits, INCLUDING a leading '-' -- silently accepting
+ * "-5" as some wrapped-around huge KB value would be far worse than just
+ * falling back. */
+static ULONG amirfb_parse_kb(const char *s)
+{
+    ULONG v = 0;
+    if (!s || !*s)
+        return 0;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9')
+            return 0;
+        v = v * 10 + (ULONG)(*s - '0');
+    }
+    return v;
+}
+
+/* issue #12: bi->MemorySize sized from ENV:AmiRFB/MAXMEM (GetVar,
+ * GVF_GLOBAL_ONLY -- same ENV:/ENVARC: convention as
+ * ~/src/amiauth/src/amiga/prefs.c) if set, else a conservative default
+ * (1/4 of the largest free fast-RAM block), either way clamped to
+ * [AMIRFB_ARENA_MIN_SIZE, AMIRFB_ARENA_MAX_SIZE] (amirfb_card.h). Opens
+ * DOSBase itself if not already open -- FindCard runs before InitCard's
+ * own DOSBase open, so it can't assume that's happened yet; leaves it
+ * open on success (InitCard's own "if (!DOSBase)" check then just skips
+ * re-opening, same global, same resident segment). */
+static ULONG amirfb_compute_arena_size(void)
+{
+    char buf[16];
+    ULONG kb, size;
+
+    if (!DOSBase)
+        DOSBase = (struct DosLibrary *)OpenLibrary((STRPTR)"dos.library", 37);
+
+    if (DOSBase) {
+        LONG len = GetVar((STRPTR)"AmiRFB/MAXMEM", (STRPTR)buf,
+                          (LONG)sizeof(buf) - 1, GVF_GLOBAL_ONLY);
+        if (len > 0) {
+            buf[len] = '\0';
+            kb = amirfb_parse_kb(buf);
+            if (kb > 0) {
+                size = kb * 1024UL;
+                if (size < AMIRFB_ARENA_MIN_SIZE) size = AMIRFB_ARENA_MIN_SIZE;
+                if (size > AMIRFB_ARENA_MAX_SIZE) size = AMIRFB_ARENA_MAX_SIZE;
+                return size;
+            }
+        }
+    }
+
+    size = AvailMem(MEMF_FAST | MEMF_LARGEST) / AMIRFB_ARENA_DEFAULT_FRACTION;
+    if (size < AMIRFB_ARENA_MIN_SIZE) size = AMIRFB_ARENA_MIN_SIZE;
+    if (size > AMIRFB_ARENA_MAX_SIZE) size = AMIRFB_ARENA_MAX_SIZE;
+    return size;
+}
+
 static BOOL FindCard(struct BoardInfo *bi __asm("a0"),
                      struct CardBase *base __asm("a6"))
 {
     APTR arena;
+    ULONG arena_size;
 
     (void)base;
 
@@ -271,16 +334,17 @@ static BOOL FindCard(struct BoardInfo *bi __asm("a0"),
      * system requirement in docs/proposal.md ("4MB fast minimum"). Failing
      * that requirement cleanly (FindCard returns FALSE) is correct: a
      * machine without it does not meet our floor. */
-    arena = AllocMem(AMIRFB_ARENA_SIZE, MEMF_FAST | MEMF_CLEAR);
+    arena_size = amirfb_compute_arena_size();
+    arena = AllocMem(arena_size, MEMF_FAST | MEMF_CLEAR);
     if (!arena) {
         KPrintF((CONST_STRPTR)"amirfb: FindCard: AllocMem(%ld) failed\n",
-                (LONG)AMIRFB_ARENA_SIZE);
+                (LONG)arena_size);
         return FALSE;
     }
 
     bi->MemoryBase   = (UBYTE *)arena;
     bi->MemoryIOBase = (UBYTE *)arena;  /* no secondary/banked aperture */
-    bi->MemorySize   = AMIRFB_ARENA_SIZE;
+    bi->MemorySize   = arena_size;
     bi->RegisterBase = NULL;            /* no MMIO -- pure software board */
 
     return TRUE;
