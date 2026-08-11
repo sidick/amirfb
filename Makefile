@@ -143,10 +143,11 @@ test-lha: card-docker
 	python3 tools/make_settings.py $(DIST_DIR)/Picasso96Settings uaegfx
 	cp tools/dist-README.txt $(DIST_DIR)/README.txt
 	cp tools/install-amirfb-test.script $(DIST_DIR)/Install
+	python3 tools/make_monitor_info.py $(DIST_DIR)/AmiRFBMon.info
 	tools/amigacc bash -c "cd $(BUILD) && lha a -q2 AmiRFB-test.lha \
 		AmiRFB-test/amirfb.card AmiRFB-test/ScreenMode.prefs \
 		AmiRFB-test/Picasso96Settings AmiRFB-test/README.txt \
-		AmiRFB-test/Install"
+		AmiRFB-test/Install AmiRFB-test/AmiRFBMon.info"
 	@echo "Wrote $(DIST_LHA)"
 
 clean:

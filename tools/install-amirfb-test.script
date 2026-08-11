@@ -35,7 +35,54 @@ EndIf
 Echo "Copying Picasso96Settings -> Devs:Picasso96Settings"
 Copy >NIL: Picasso96Settings Devs:Picasso96Settings CLONE
 
-; 3. Optional: make Workbench boot straight onto the amirfb 800x600 mode.
+; 3. The monitor -> Devs:Monitors/AmiRFBMon (+ .info). This is what makes
+;    P96 actually LOAD the card at boot (LoadMonDrvs runs it). We can't
+;    ship a monitor binary (they're third-party), so clone one from your
+;    own Picasso96 install and give it OUR icon (BOARDTYPE=amirfb).
+If Exists Devs:Monitors/AmiRFBMon
+  Echo "Devs:Monitors/AmiRFBMon already present -- refreshing its icon only."
+Else
+  Set MONSRC ""
+  If Exists Devs:Monitors/Altais
+    Set MONSRC Altais
+  EndIf
+  If "$MONSRC" EQ ""
+    If Exists Devs:Monitors/uaegfx
+      Set MONSRC uaegfx
+    EndIf
+  EndIf
+  If "$MONSRC" EQ ""
+    If Exists Devs:Monitors/PicassoIV
+      Set MONSRC PicassoIV
+    EndIf
+  EndIf
+  If "$MONSRC" EQ ""
+    If Exists Devs:Monitors/CyberVisionPPC
+      Set MONSRC CyberVisionPPC
+    EndIf
+  EndIf
+  If "$MONSRC" EQ ""
+    If Exists Devs:Monitors/CyberVision64
+      Set MONSRC CyberVision64
+    EndIf
+  EndIf
+  If "$MONSRC" EQ ""
+    If Exists Devs:Monitors/Piccolo
+      Set MONSRC Piccolo
+    EndIf
+  EndIf
+  If "$MONSRC" EQ ""
+    Echo "Couldn't find a Picasso96 monitor in Devs:Monitors/ to clone."
+    Echo "Copy any one of yours to Devs:Monitors/AmiRFBMon by hand, then"
+    Echo "re-run  Execute Install  -- it'll just add the amirfb icon."
+    Quit 10
+  EndIf
+  Echo "Cloning Devs:Monitors/$MONSRC -> Devs:Monitors/AmiRFBMon"
+  Copy >NIL: Devs:Monitors/$MONSRC Devs:Monitors/AmiRFBMon
+EndIf
+Copy >NIL: AmiRFBMon.info Devs:Monitors/AmiRFBMon.info CLONE
+
+; 4. Optional: make Workbench boot straight onto the amirfb 800x600 mode.
 Ask "Also set Workbench to boot onto amirfb 800x600 (ScreenMode.prefs)?"
 If WARN
   If Not Exists ENVARC:Sys

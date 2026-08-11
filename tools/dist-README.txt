@@ -20,7 +20,15 @@ What's in this archive
                         but no usable resolution is offered at all.
   ScreenMode.prefs     A known-good ScreenMode prefs file that makes
                         Workbench boot straight onto the driver's
-                        800x600/16-bit mode. Optional -- see step 4.
+                        800x600/16-bit mode. Optional -- see step 5.
+  AmiRFBMon.info       The Workbench icon (ToolTypes: BOARDTYPE=amirfb
+                        etc) for the monitor that makes P96 load the card
+                        at boot. Just the icon -- the monitor *program*
+                        can't be redistributed (it's third-party), so the
+                        Install script clones one from your own Picasso96
+                        install; see step 3.
+  Install              A quick AmigaDOS install script (not a real
+                        installer). `Execute Install` from this drawer.
   README.txt           This file.
 
 Prerequisites (assumed already set up on your end)
@@ -37,7 +45,7 @@ Prerequisites (assumed already set up on your end)
 Install
 -------
   Quick path: from a Shell, cd into this drawer and run `Execute Install`
-  -- it does steps 1-2 below (and offers step 4's boot-onto-800x600). It's
+  -- it does steps 1-3 below (and offers step 5's boot-onto-800x600). It's
   a plain test script, not a real installer; the manual steps are here too
   if you'd rather do it yourself or see exactly what it touches.
 
@@ -46,10 +54,19 @@ Install
      have a Devs:Picasso96Settings from another board, don't overwrite
      it blindly -- ask, since merging two boards' settings by hand
      isn't documented here yet).
-  3. Reboot. P96 scans Libs:Picasso96/ for card drivers at boot, so a
-     newly-copied .card file needs a reboot to be picked up -- just
-     dropping the file in isn't enough on its own.
-  4. After rebooting, open Workbench's own Prefs/ScreenMode. You
+  3. Give P96 a monitor so it actually loads the card at boot:
+       - Duplicate any existing Picasso96 monitor from Devs:Monitors/
+         (e.g. Altais, uaegfx, PicassoIV, ...) to Devs:Monitors/AmiRFBMon.
+         We can't ship a monitor program -- they're third-party -- but any
+         one of yours works as the loader; it's the ToolTypes that matter.
+       - Copy the included AmiRFBMon.info to Devs:Monitors/AmiRFBMon.info
+         so AmiRFBMon carries BOARDTYPE=amirfb (and the board's other
+         ToolTypes). This icon is ours, so it's in the archive; the
+         Install script does both of these for you.
+  4. Reboot. P96 scans Libs:Picasso96/ for card drivers and runs the
+     Devs:Monitors/ files at boot, so a newly-copied .card + monitor need
+     a reboot to be picked up -- just dropping the files in isn't enough.
+  5. After rebooting, open Workbench's own Prefs/ScreenMode. You
      should see 18 new mode entries from this driver (the resolutions
      listed above, each in 16-bit and 8-bit -- board name is "uaegfx",
      this driver's compatibility identity, not "amirfb.card"). The
@@ -67,7 +84,7 @@ Install
                 do this once you're happy things work, since it
                 changes your default boot screen.
 
-  Alternative to step 4's "Save" (800x600 only): if you'd rather not
+  Alternative to step 5's "Save" (800x600 only): if you'd rather not
   drive the Prefs editor yourself, just copy the included
   ScreenMode.prefs to ENVARC:Sys/ScreenMode.prefs and reboot -- same
   effect, pre-made. To undo it, delete that file (from another disk /
