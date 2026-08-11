@@ -58,7 +58,7 @@ the part above the split; 1 means below the split. With a split active P96 calls
 `d0=0` then `d0=1`. `d0` is not populated before P96 3.3.0, so check the rtg.library
 version before trusting it.
 
-### SetPanning — `bi(a0)`, `Memory(a1)`, `Width.w(d0)`, `XOffset.w(d1)`, `YOffset.w(d2)`, `Height.w(d3 — see note)`, `RGBFormat(d7)`
+### SetPanning — `bi(a0)`, `Memory(a1)`, `Width.w(d0)`, `XOffset.w(d1)`, `YOffset.w(d2)`, `MaxX.w(d3 — see note)`, `RGBFormat(d7)`
 
 Set the view origin. `a1` is the screen bitmap start as an **Amiga address** — subtract
 `bi->MemoryBase` to get the offset the chip wants.
@@ -74,10 +74,9 @@ disables splitting for autoscroll screens.
 `d4` (height) arrives only from P96 3.3.1 / rtg.library V44. Chips like the INMOS
 G300/G364 need it; most don't.
 
-> **Settled by disassembly across three releases: the height is in `d3`, and it has
-> never been anywhere else.** Call sites for `bi->SetPanning` (BoardInfo offset
-> 298 = 0x12A) were disassembled in P96 3.4.0, 3.5.0 and 3.6.2. All three set up
-> identical register state at the `jsr`:
+> **Settled two ways now, and they disagree — trust the live trace.** The disassembly
+> below (P96 3.4.0/3.5.0/3.6.2, all three identical at the call site) reads `d3` from
+> `BitMapExtra + 0x2a` and the field there was assumed to be "height" by name:
 >
 > ```
 > a0 = struct BoardInfo *
@@ -85,27 +84,37 @@ G300/G364 need it; most don't.
 > d0 = bme->Width                 (BitMapExtra + 0x28)
 > d1 = XOffset
 > d2 = YOffset
-> d3 = bme->Height                (BitMapExtra + 0x2a)   <-- height
+> d3 = <value at BitMapExtra + 0x2a>
 > d7 = RGBFormat                  (gbi_RGBFormat 0x232, or BitMapExtra + 0x24)
 > ```
 >
-> The generated code is structurally identical in all three, down to the same
-> stash-and-reload of the height through the stack. This matches the `__REGD3`
-> declaration in the P96 3.6.0 `boardinfo.h`. The iComp wiki's `d4` is simply wrong, and
-> was never right within the 3.x line.
+> But a **live trace** (amirfb project, issue #65, free P96 40.x, two differently-sized
+> mode activations logged from inside a real `SetPanning`) got `d3=799` at `Width=800`
+> and `d3=639` at `Width=640` — both exactly `Width - 1`, and neither matches either
+> mode's actual height (600, 480). So whatever `BitMapExtra + 0x2a` is called
+> internally, the value P96 actually puts in `d3` is **`MaxX`, the bitmap's rightmost
+> valid column (Width − 1)** — not height. Two adjacent BitMapExtra fields easily
+> explain a one-word misattribution from static disassembly alone; the live value is
+> unambiguous either way. The register did not move (still `d3`, matching the P96 3.6.0
+> `boardinfo.h`'s `__REGD3`) — only the field's identity was wrong.
 >
-> **There is therefore no migration hazard** — no driver needs a version check for this,
-> because the register did not move. Just use `d3`.
+> **Practical effect on the "no migration hazard" / "just use d3" conclusion: none.**
+> `d3` is still always populated, still needs no version check. It just isn't height —
+> a driver that actually wants scan-out height (rare; see the INMOS G300/G364 note
+> above, gated on P96 3.3.1+/V44's separate `d4`/height-via-ModeInfo path) cannot get it
+> from `d3`.
 >
-> **Why the error propagated:** ZZ9000.card declares `__REGD4(UWORD height)` and never
-> reads the parameter — the word `height` appears once, in the declaration.
-> VideoCore.card omits it from its prototype entirely. A wrong register for an argument
-> nobody reads produces no symptom, so a working driver carried the mistake forward
-> unchallenged. This is why "a shipping driver must be right" was the wrong inference: a
-> driver validates only the paths it exercises.
+> **Why the disassembly-only conclusion looked airtight:** ZZ9000.card declares
+> `__REGD4(UWORD height)` and never reads the parameter — the word `height` appears
+> once, in the declaration. VideoCore.card omits it from its prototype entirely. A wrong
+> register/field for an argument nobody reads produces no symptom, so neither a working
+> driver nor a static disassembly catches it. This is why "a shipping driver must be
+> right" was the wrong inference, and — one level deeper — why "disassembly settles it"
+> can still be wrong too: a field's *name* in a hand-reconstructed struct layout is a
+> guess dressed as a fact until something actually reads the value live.
 >
-> Simplest resolution remains: most drivers never need height — derive panning from
-> width and the ModeInfo and don't declare the argument at all.
+> Simplest resolution remains: most drivers never need `d3` at all — derive panning from
+> `Width`/`XOffset`/`YOffset` and the ModeInfo, and don't declare the argument.
 
 ### SetColorArray — `bi(a0)`, `startindex.w(d0)`, `count.w(d1)`
 

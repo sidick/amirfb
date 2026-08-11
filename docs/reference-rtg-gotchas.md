@@ -172,8 +172,16 @@ Note the real register conventions (the typedef must match — an invented extra
 also corrupts the stride):
 
 - `SetGC(a0=BoardInfo, a1=ModeInfo, d0=border)` — reads Width/Height/Depth/Flags from ModeInfo.
-- `SetPanning(a0=BoardInfo, a1=Memory, d0=Width, d1=XOffset, d2=YOffset, d7=RGBFormat)` —
-  there is **no** stride/`d3` argument; do not invent one.
+- `SetPanning(a0=BoardInfo, a1=Memory, d0=Width, d1=XOffset, d2=YOffset, d3=MaxX, d7=RGBFormat)` —
+  `d3` **does** exist and is always populated (live-traced, issue #65, amirfb project:
+  `d3=799` at `Width=800`, `d3=639` at `Width=640` — `Width - 1` in both cases, i.e. the
+  bitmap's rightmost valid column, not a stride or height). This page previously said
+  "no stride/d3 argument; do not invent one" — that conflated two separate claims: `d3`
+  not being *the source of the stride* is still correct (the stride genuinely comes from
+  `bi->BitMapExtra->Width` regardless, per this gotcha's own fix above), but `d3` is a
+  real, populated argument all the same. Don't read the "invented extra arg" warning
+  above as "d3 doesn't exist" — it's the arg your driver reads for stride that must
+  match the real ABI, and stride was never d3's job to begin with.
 
 ---
 

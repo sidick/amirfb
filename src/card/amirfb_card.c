@@ -609,20 +609,24 @@ static void AmirfbSetGC(struct BoardInfo *bi __asm("a0"),
  * order-independent, but plain-C function-pointer-type compatibility is
  * positional, so this must match the header's declaration order exactly
  * or the bi->SetPanning assignment below silently mistypes the pointer.
- * d3's meaning is contested between internal references (gotchas #4 says
- * it doesn't exist; the newer functions-core.md disassembly says height)
- * -- never read it either way. */
+ * d3 settled live (issue #65): two internal references disagreed --
+ * gotchas #4 claimed no d3 argument exists at all, functions-core.md's
+ * disassembly claimed d3 == bitmap height. Neither: live trace across
+ * two differently-sized modes gave d3=799 at width=800 and d3=639 at
+ * width=640 -- d3 is max_x, the bitmap's rightmost valid column
+ * (width - 1), unrelated to height. Still unused here (max_x isn't
+ * needed for base/offset tracking), but named accurately now. */
 static void AmirfbSetPanning(struct BoardInfo *bi __asm("a0"),
                              UBYTE *memory __asm("a1"),
                              UWORD width __asm("d0"),
-                             UWORD bpr __asm("d3"),
+                             UWORD max_x __asm("d3"),
                              WORD xoffset __asm("d1"),
                              WORD yoffset __asm("d2"),
                              RGBFTYPE format __asm("d7"))
 {
     ULONG geom, frame_bytes;
 
-    (void)bpr; (void)format;
+    (void)max_x; (void)format;
 
     /* Documented driver obligation (functions-core.md: "must copy d1/d2
      * into bi->XOffset/YOffset, or sprite positioning breaks"). */
