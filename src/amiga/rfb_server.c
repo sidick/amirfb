@@ -17,6 +17,7 @@
 #include <exec/io.h>
 #include <proto/exec.h>
 #include <proto/dos.h>
+#include <dos/dos.h>
 #include <proto/socket.h>
 #include <proto/intuition.h>
 #include <proto/keymap.h>
@@ -146,6 +147,37 @@ void AmirfbServerPushDirty(const dirty_rec *rec)
     (((AMIRFB_MAX_WIDTH + TILE_HASH_TILE_SIZE - 1) / TILE_HASH_TILE_SIZE) * \
      ((AMIRFB_MAX_HEIGHT + TILE_HASH_TILE_SIZE - 1) / TILE_HASH_TILE_SIZE))
 static uint32_t g_tile_hashes[AMIRFB_TILE_HASH_MAX_TILES];
+
+/* issue #54: the scan used to be gated on "WaitSelect's wakeup was a pure
+ * timeout" (nothing else ready), which sounds like it paces the scan to
+ * this interval but actually starves it completely under normal client
+ * behaviour -- a client keeping an incremental RFB session alive re-sends
+ * a FramebufferUpdateRequest immediately after each reply, so the socket
+ * has data on nearly every iteration and WaitSelect essentially never
+ * returns via the timeout path for as long as the session stays live.
+ * Confirmed live: a real Workbench pulldown menu, held open under a
+ * continuously-polling client, never got caught for 8+ seconds (16x this
+ * interval) -- not delayed, just never scanned at all. The fix pages the
+ * scan on real elapsed time instead (serve_connection's last_tile_scan/
+ * datestamp_elapsed_ticks below), independent of what woke this
+ * particular loop iteration. TICKS_PER_SECOND (dos/dos.h) is always 50;
+ * DateStamp() is dos.library-only (no new device open, unlike
+ * timer.device/ReadEClock -- consistent with this server already using
+ * dos.library elsewhere) and its 20ms tick resolution is well under this
+ * 500ms interval. */
+#define AMIRFB_TILE_HASH_INTERVAL_US 500000
+#define AMIRFB_TILE_HASH_INTERVAL_TICKS (AMIRFB_TILE_HASH_INTERVAL_US / (1000000 / TICKS_PER_SECOND))
+
+/* Ticks elapsed from `from` to `to`, both DateStamp()s from the same
+ * session (so ds_Days never wraps in a way that matters here). Not a
+ * general-purpose date library function -- just enough to compare two
+ * nearby samples. */
+static LONG datestamp_elapsed_ticks(const struct DateStamp *from, const struct DateStamp *to)
+{
+    LONG from_ticks = (from->ds_Days * 24L * 60L + from->ds_Minute) * (LONG)TICKS_PER_SECOND + from->ds_Tick;
+    LONG to_ticks = (to->ds_Days * 24L * 60L + to->ds_Minute) * (LONG)TICKS_PER_SECOND + to->ds_Tick;
+    return to_ticks - from_ticks;
+}
 
 static void amirfb_tile_changed(void *ctx, uint16_t x, uint16_t y, uint16_t w, uint16_t h)
 {
@@ -1249,6 +1281,7 @@ static int serve_connection(int fd)
     rfb_session_ops ops;
     uint8_t buf[256];
     long n;
+    struct DateStamp last_tile_scan;  /* issue #54 -- see AMIRFB_TILE_HASH_INTERVAL_TICKS */
     /* Whatever mode is active right now (issue #29) -- read once here,
      * as a single read of the packed geometry (see amirfb_card.h) rather
      * than two separate global reads, and reused for BOTH cfg.width/height
@@ -1335,6 +1368,7 @@ static int serve_connection(int fd)
         dirty_queue_init(&g_dirty_queue);
         tile_hash_scan(g_framebuffer, (size_t)init_w * AMIRFB_BYTESPERPIXEL,
                       init_w, init_h, g_tile_hashes, NULL, NULL);
+        DateStamp(&last_tile_scan);
     }
 
     for (;;) {
@@ -1346,19 +1380,25 @@ static int serve_connection(int fd)
         FD_ZERO(&readfds);
         FD_SET(fd, &readfds);
 
-        /* AMIRFB_TILE_HASH_INTERVAL also paces the tile-hash scan below --
-         * see its own comment. Reset every iteration: WaitSelect may
-         * update the timeval with remaining time on early return, same
-         * as POSIX select(). */
+        /* This bounds how promptly we react when NEITHER the socket nor
+         * the dirty signal has anything for us -- it is NOT what paces
+         * the tile-hash scan below (issue #54: that used to be the
+         * assumption, and it made the scan starve under any client
+         * keeping a live incremental session, since the socket then has
+         * data almost every iteration and this timeout rarely fires at
+         * all). The scan is paced independently by real elapsed time
+         * (last_tile_scan below), so this value only needs to be "short
+         * enough that an otherwise-idle connection still notices new
+         * dirty data reasonably promptly" -- AMIRFB_TILE_HASH_INTERVAL_US
+         * happens to double as a reasonable value for that too, not
+         * because the two are coupled. */
         tv.tv_secs = 0;
-        tv.tv_micro = 500000; /* 500ms: a fixed default for this first pass --
-            real emulated/real-hardware tuning profiles are issue #16. */
+        tv.tv_micro = AMIRFB_TILE_HASH_INTERVAL_US;
 
         /* Blocks until the socket has data, our dirty signal fires, or the
          * timeout elapses -- the standard bsdsocket idiom for mixing
          * socket I/O with arbitrary Exec signals in one wait, so we react
-         * to accelerated-op updates promptly without polling, while the
-         * timeout paces the tile-hash scan (see below) on its own schedule. */
+         * to accelerated-op updates promptly without polling. */
         nready = WaitSelect(fd + 1, &readfds, NULL, NULL, &tv, &sigmask);
         if (nready < 0)
             break;
@@ -1382,14 +1422,28 @@ static int serve_connection(int fd)
         if (amirfb_handle_mode_switch(&c, &sess) < 0)
             break;
 
-        /* Neither the socket nor our dirty signal woke us -- the timeout
-         * did. Tile-hash scan for direct CPU writes under LockBitMap,
-         * which no render-vector hook can observe at all (confirmed live:
-         * opening a Workbench menu renders correctly into the shadow
-         * buffer but produces zero hook records for it -- issue #10).
-         * Pushes discovered changes straight into g_dirty_queue; no
-         * Signal() needed since amirfb_try_send_update() runs right below
-         * in this same iteration.
+        /* Tile-hash scan for direct CPU writes under LockBitMap, which no
+         * render-vector hook can observe at all (confirmed live: opening
+         * a Workbench menu renders correctly into the shadow buffer but
+         * produces zero hook records for it -- issue #10). Pushes
+         * discovered changes straight into g_dirty_queue; no Signal()
+         * needed since amirfb_try_send_update() runs right below in this
+         * same iteration.
+         *
+         * Gated on real elapsed time since the last scan (issue #54),
+         * checked every iteration regardless of what woke it -- NOT on
+         * "did neither the socket nor the dirty signal have anything
+         * this iteration", which sounds like it paces the scan to
+         * AMIRFB_TILE_HASH_INTERVAL_US but actually starves it under any
+         * client keeping a live incremental RFB session: such a client
+         * re-sends a FramebufferUpdateRequest immediately after every
+         * reply, so the socket has data on nearly every iteration and
+         * that old condition was almost never true for as long as the
+         * session stayed live. Confirmed live: a real Workbench pulldown
+         * menu, held open under exactly that continuous-polling pattern,
+         * was never caught for 8+ seconds (16x this interval) under the
+         * old gating -- not delayed, just never scanned. DateStamp()'s
+         * 20ms tick resolution is well under this 500ms interval.
          *
          * Uses c->width/c->height -- NOT a fresh g_amirfb_active_geometry
          * read -- deliberately, and this one took several rounds to find
@@ -1414,11 +1468,15 @@ static int serve_connection(int fd)
          * this same iteration and updates it to match any detected switch
          * before this line ever executes, so it can never be newer than
          * what has actually been announced. */
-        if (!FD_ISSET(fd, &readfds) &&
-            !(g_dirty_signal_num >= 0 && (sigmask & (1UL << g_dirty_signal_num)))) {
-            tile_hash_scan(g_framebuffer, (size_t)c.width * AMIRFB_BYTESPERPIXEL,
-                          c.width, c.height, g_tile_hashes,
-                          amirfb_tile_changed, NULL);
+        {
+            struct DateStamp now;
+            DateStamp(&now);
+            if (datestamp_elapsed_ticks(&last_tile_scan, &now) >= AMIRFB_TILE_HASH_INTERVAL_TICKS) {
+                tile_hash_scan(g_framebuffer, (size_t)c.width * AMIRFB_BYTESPERPIXEL,
+                              c.width, c.height, g_tile_hashes,
+                              amirfb_tile_changed, NULL);
+                last_tile_scan = now;
+            }
         }
 
         /* Checked on every wake-up regardless of which event fired: a
