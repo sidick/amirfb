@@ -61,6 +61,23 @@ Install
   the CLI if the machine won't boot interactively for some reason) and
   reboot again.
 
+Recovery
+--------
+  If you're about to try something that might leave the display
+  unusable (a new ScreenMode, testing on real hardware, etc.), you can
+  pre-arm a safe-mode flag from a working session: create an empty file
+  at ENVARC:AmiRFB/SAFEMODE (e.g. `Echo 1 >ENVARC:AmiRFB/SAFEMODE`) and
+  reboot. The driver then skips registering the board entirely --
+  Workbench falls back to whatever other display is available, same as
+  if the driver weren't installed at all. Delete the file and reboot
+  again to go back to normal.
+
+  This only helps if you can still reach a Shell *before* the boot that
+  causes trouble -- it's not a fix for "already stuck, no way in". For
+  that, the machine's own Early Startup Control (hold both mouse
+  buttons at boot) still works: disable amirfb.card from there, same as
+  any other card driver.
+
 Connect
 -------
   Point any VNC client at <the Amiga's IP address>:5900. No

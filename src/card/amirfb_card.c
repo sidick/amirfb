@@ -320,6 +320,38 @@ static ULONG amirfb_compute_arena_size(void)
     return size;
 }
 
+/* issue #35: pre-armed recovery escape hatch. ENVARC:AmiRFB/SAFEMODE
+ * (presence, not content -- `Echo 1 >ENVARC:AmiRFB/SAFEMODE` to arm,
+ * delete the file to disarm) makes FindCard fail cleanly, the same
+ * degraded-but-not-fatal path an AllocMem failure already takes (see the
+ * comment above that call below): the board doesn't register at all,
+ * P96/Workbench falls back to whatever other display is available.
+ *
+ * Deliberately NOT a boot-time held-key-combo (the issue's original
+ * idea): InitCard runs before input.device is necessarily up, and
+ * reading a combo that early would mean raw CIA/POTGO register access --
+ * real hardware-register programming this driver doesn't otherwise do,
+ * for a recovery path that only needs to work occasionally. This is the
+ * "I anticipate trouble and can still reach a Shell right now" case
+ * (e.g. about to test a new ScreenMode); it does NOT cover "already
+ * stuck with no way in" -- that's still the pre-existing manual path
+ * (hold both mouse buttons at boot -> Early Startup Control -> disable
+ * amirfb.card), unaffected by this. A held-combo mechanism for that case
+ * remains open if it's ever needed badly enough to justify the
+ * hardware-register work. */
+static BOOL amirfb_safe_mode_requested(void)
+{
+    char buf[4];
+
+    if (!DOSBase)
+        DOSBase = (struct DosLibrary *)OpenLibrary((STRPTR)"dos.library", 37);
+    if (!DOSBase)
+        return FALSE;
+
+    return GetVar((STRPTR)"AmiRFB/SAFEMODE", (STRPTR)buf,
+                 (LONG)sizeof(buf), GVF_GLOBAL_ONLY) >= 0;
+}
+
 static BOOL FindCard(struct BoardInfo *bi __asm("a0"),
                      struct CardBase *base __asm("a6"))
 {
@@ -327,6 +359,12 @@ static BOOL FindCard(struct BoardInfo *bi __asm("a0"),
     ULONG arena_size;
 
     (void)base;
+
+    if (amirfb_safe_mode_requested()) {
+        KPrintF((CONST_STRPTR)"amirfb: FindCard: ENVARC:AmiRFB/SAFEMODE set, "
+                "skipping board registration\n");
+        return FALSE;
+    }
 
     /* We ARE the "hardware": no expansion-bus probe (contrast
      * PiccoloSD64.card.asm's FindConfigDev loop, which is real-Zorro-only).
