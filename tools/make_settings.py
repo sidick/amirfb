@@ -107,6 +107,15 @@ MODES = (
     (640, 480, (8, 16), 0x60101000),
     (1024, 768, (8, 16), 0x60201000),
     (960, 540, (8, 16), 0x60301000),
+    # issue #58 (SetGC-primary capture) made stride collisions legal,
+    # unblocking these: 720p, plus the native-geometry twins from issue
+    # #19's design note (PAL ilace/PAL, NTSC ilace/NTSC hires) -- all
+    # >= Workbench's 640x200 minimum, so usable as desktop modes today.
+    (1280, 720, (8, 16), 0x60401000),
+    (640, 512, (8, 16), 0x60501000),
+    (640, 256, (8, 16), 0x60601000),
+    (640, 400, (8, 16), 0x60701000),
+    (640, 200, (8, 16), 0x60801000),
 )
 
 

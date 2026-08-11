@@ -11,9 +11,11 @@ What's in this archive
 -----------------------
   amirfb.card          The driver itself.
   Picasso96Settings    Tells Picasso96 about this board's supported
-                        modes: 800x600, 640x480, 1024x768 and 960x540
+                        modes: 800x600, 640x480, 1024x768, 960x540
                         (quarter-1080p, scales cleanly 2x to 1920x1080),
-                        each in both 16-bit and 8-bit/256-colour.
+                        1280x720, and the native-geometry sizes 640x512/
+                        400/256/200 -- each in both 16-bit and 8-bit/
+                        256-colour (18 modes total).
                         Required -- without it the driver still runs,
                         but no usable resolution is offered at all.
   ScreenMode.prefs     A known-good ScreenMode prefs file that makes
@@ -43,12 +45,13 @@ Install
      newly-copied .card file needs a reboot to be picked up -- just
      dropping the file in isn't enough on its own.
   4. After rebooting, open Workbench's own Prefs/ScreenMode. You
-     should see eight new mode entries from this driver (800x600,
-     640x480, 1024x768 and 960x540, each in 16-bit and 8-bit -- board
-     name is "uaegfx", this driver's compatibility identity, not
-     "amirfb.card"). The 8-bit variants redraw roughly twice as fast
-     (half the bytes per pixel) at the cost of a 256-colour palette --
-     worth trying on slower machines/links. Select the
+     should see 18 new mode entries from this driver (the resolutions
+     listed above, each in 16-bit and 8-bit -- board name is "uaegfx",
+     this driver's compatibility identity, not "amirfb.card"). The
+     8-bit variants redraw roughly twice as fast (half the bytes per
+     pixel) at the cost of a 256-colour palette -- worth trying on
+     slower machines/links; the smaller native-geometry modes
+     (640x256/200) are the fastest of all. Select the
      one you want and click:
        - Use   to switch to it live, for that session only (easiest
                 way to try it out -- reboot or pick your old mode to
@@ -90,8 +93,8 @@ Connect
   a network you trust.
 
   Known rough edges in this build:
-  - Eight fixed modes only (the four resolutions above, each at
-    16-bit and 8-bit) -- no free mode negotiation yet.
+  - 18 fixed modes only (the resolutions above, each at 16-bit and
+    8-bit) -- no free mode negotiation yet.
   - On the 8-bit screen, the mouse pointer shown over VNC doesn't
     update its shape/colours (it keeps whatever was last captured on a
     16-bit screen); everything else works, including palette changes.

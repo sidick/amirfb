@@ -37,7 +37,7 @@
  * RFB server's static tile-hash array (g_tile_hashes in rfb_server.c)
  * both need a fixed upper bound, not something computed from a runtime
  * loop over the mode table. */
-#define AMIRFB_MAX_WIDTH  1024
+#define AMIRFB_MAX_WIDTH  1280
 #define AMIRFB_MAX_HEIGHT 768
 
 /* The currently-active mode's geometry, per amirfb_capture_active_geometry's

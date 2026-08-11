@@ -273,16 +273,34 @@ struct amirfb_mode {
  * mode -- an early 320x256 CLUT entry "didn't activate" for exactly
  * that reason, no P96 or driver involvement at all. All three shipped
  * geometries clear that bar. */
+/* Within each stride-sharing group (all the 640-wide entries at one
+ * depth, and 640x480@16 vs 1280x720@8, both stride 1280), the FIRST
+ * entry is what amirfb_capture_active_geometry's fallback picks when
+ * SetGC hasn't spoken -- keep the classic/most-likely candidate first
+ * (640x480, then the native twins; see issue #58). */
 static const struct amirfb_mode g_modes[] = {
     { 800,  600,  2 }, /* unchanged from P1/P2 -- R5G6B5 */
     { 640,  480,  2 },
     { 1024, 768,  2 },
     { 960,  540,  2 }, /* quarter-1080p: scales cleanly 2x to 1920x1080 in
                         * any client-side scaler (Simon's suggestion) */
+    { 1280, 720,  2 }, /* 720p (issue #58 made stride collisions legal) */
+    { 640,  512,  2 }, /* native-geometry twins (issue #19 design note):
+                        * PAL ilace / PAL / NTSC ilace / NTSC hires -- all
+                        * >= Workbench's own 640x200 minimum, so usable as
+                        * plain desktop modes today too, and small = fast */
+    { 640,  256,  2 },
+    { 640,  400,  2 },
+    { 640,  200,  2 },
     { 800,  600,  1 }, /* issue #11: 8-bit CLUT */
     { 640,  480,  1 },
     { 1024, 768,  1 },
     { 960,  540,  1 },
+    { 1280, 720,  1 },
+    { 640,  512,  1 },
+    { 640,  256,  1 },
+    { 640,  400,  1 },
+    { 640,  200,  1 },
 };
 #define AMIRFB_NUM_MODES (sizeof(g_modes) / sizeof(g_modes[0]))
 
@@ -504,29 +522,31 @@ static void AmirfbSetDAC(struct BoardInfo *bi __asm("a0"),
     (void)bi; (void)unused; (void)format;
 }
 
-/* No CRTC to program (we have no real one). Per the ABI docs this is
- * documented as the core's "activate this mode" call, and issue #29
- * originally captured the active geometry here -- but live testing under
- * this rtg.library (2026-07-25/26) proved SetGC is simply never invoked,
- * confirmed under BOTH free P96 40.x (amiberry) and a real iComp P96
- * 3.6.2 install (rtg.library 43.x, Simon's own licence) -- zero calls,
- * at boot or on a live mode switch, on either version. Not a
- * version-specific gap: more likely never invoked at all for a loaded
- * third-party card in this kind of setup (boots directly onto our
- * board's mode rather than switching to it live, which may be handled
- * differently). The real, reliable signal turned out to be render-op
- * RenderInfo->BytesPerRow (see amirfb_capture_active_geometry below) --
- * kept here too, harmlessly, in case some other rtg.library build/
- * configuration ever does call it. Bounds-checked the same way
- * AmirfbCalculateBytesPerRow already is (2026-07-27: found this one
- * WASN'T actually, despite this comment already claiming it was --
- * mi->Width/Height fed straight into g_amirfb_active_geometry
- * unconditionally. Same poisoned-mi hazard documented on
- * AmirfbCalculateBytesPerRow below applies here too if this ever does
- * fire: an out-of-range width/height would overflow rfb_server.c's
- * g_tile_hashes[], which is fixed-sized for AMIRFB_MAX_WIDTH/HEIGHT on
- * the documented invariant that tile_hash_scan() is only ever called
- * with bounds-checked geometry). */
+/* No CRTC to program (we have no real one) -- but this is now the
+ * PRIMARY active-geometry/depth capture source (issue #58, the ZZ9000
+ * driver's own pattern: its SetGC stores the received ModeInfo and
+ * nothing ever infers geometry from render ops).
+ *
+ * History, because this reversed twice: issue #29's live testing
+ * (2026-07-25/26) found SetGC never invoked at all, on both free 40.x
+ * and real iComp 3.6.2 -- TRUE AT THE TIME, but only because no
+ * settings-attached mode existed yet: the issue-#44 fix (shipped
+ * Devs:Picasso96Settings under the BT_uaegfx masquerade) made the whole
+ * activation vector group live, and since then SetGC demonstrably fires
+ * for every activation including the boot-time first one (probe traces,
+ * 2026-08-11, free 40.x). The render-op stride capture
+ * (amirfb_capture_active_geometry below) is demoted to a fallback that
+ * never overrides a geometry whose stride already matches -- which is
+ * what allows several modes to share a stride (native-twin geometries,
+ * issue #58) with SetGC's answer as the tiebreaker.
+ *
+ * Bounds-checked the same way AmirfbCalculateBytesPerRow is (2026-07-27:
+ * found this one WASN'T actually, despite an earlier comment claiming it
+ * was -- mi->Width/Height fed straight into g_amirfb_active_geometry
+ * unconditionally. An out-of-range width/height would overflow
+ * rfb_server.c's g_tile_hashes[], which is fixed-sized for
+ * AMIRFB_MAX_WIDTH/HEIGHT on the documented invariant that
+ * tile_hash_scan() is only ever called with bounds-checked geometry). */
 static void AmirfbSetGC(struct BoardInfo *bi __asm("a0"),
                         struct ModeInfo *mi __asm("a1"),
                         BOOL border __asm("d0"))
@@ -956,23 +976,40 @@ static APTR AmirfbAllocCardMemAbs(struct BoardInfo *bi __asm("a0"),
  * signal for this board's architecture; not retried here. */
 static void amirfb_capture_active_geometry(struct BoardInfo *bi, struct RenderInfo *ri)
 {
+    ULONG geom;
     size_t i;
 
     if (ri->Memory != (APTR)bi->MemoryBase || ri->BytesPerRow <= 0)
         return;
 
-    /* issue #11: RenderInfo carries no format field, only BytesPerRow --
-     * so unlike AmirfbCalculateBytesPerRow (which gets the real format
-     * directly), this has to identify BOTH the active mode AND its
-     * bytesperpixel from stride alone. Multiplying each candidate mode's
-     * own width*bytesperpixel and comparing against the real stride
-     * (rather than dividing stride by a fixed constant, which would
-     * silently compute half the real width for a 1-byte/pixel CLUT mode)
-     * is unambiguous because every g_modes[] entry has a distinct STRIDE
-     * (the table's own documented invariant, successor to #38's
-     * distinct-widths rule) -- at most one entry's width*bytesperpixel
-     * can ever equal a given real stride, even with the same geometry
-     * present at both depths. */
+    /* issue #58: DEMOTED to a fallback. AmirfbSetGC is now the primary
+     * geometry/depth source (the ZZ9000 driver's pattern -- its SetGC
+     * stores the received ModeInfo and nothing ever infers geometry from
+     * render ops): "SetGC never fires" was only ever true before the
+     * issue-#44 settings-file fix made the activation vector group live;
+     * every mode switch AND the boot-time first activation demonstrably
+     * call it now (probe traces, 2026-08-11, free 40.x baseline).
+     *
+     * If the current geometry's own stride already matches this render
+     * op's real stride, whatever set it (SetGC, normally) stands --
+     * critically, this is what lets several modes share a stride (the
+     * five 640-wide-at-a-depth native-twin geometries, issue #58): a
+     * stride match can't distinguish them, but it doesn't need to,
+     * because SetGC already told us which one is active and nothing
+     * about a matching stride contradicts that.
+     *
+     * Only when the stride genuinely disagrees with the current geometry
+     * (SetGC missed an activation -- e.g. the pre-settings-file boot
+     * window, or an rtg.library build that really doesn't call it) does
+     * the table lookup below run, taking the FIRST stride match -- so
+     * within any stride-sharing group, order g_modes[] with the most
+     * likely fallback candidate (640x480, the classic) before the
+     * exotics. */
+    geom = g_amirfb_active_geometry;
+    if ((UWORD)(AMIRFB_GEOMETRY_WIDTH(geom) * AMIRFB_GEOMETRY_BPP(geom))
+        == ri->BytesPerRow)
+        return;
+
     for (i = 0; i < AMIRFB_NUM_MODES; i++) {
         if ((UWORD)(g_modes[i].width * g_modes[i].bytesperpixel) == ri->BytesPerRow) {
             g_amirfb_active_geometry =
