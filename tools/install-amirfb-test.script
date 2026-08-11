@@ -1,0 +1,52 @@
+; Install -- quick AmiRFB test installer. NOT a real installer: no
+; Installer-utility script, no icons, no uninstall. Just copies the three
+; files where the README says to, so a tester doesn't have to do it by
+; hand. Run it from INSIDE this drawer, from a Shell:
+;
+;     Execute Install
+;
+; (Execute doesn't need the script 's' protection bit, which an .lha
+; won't carry reliably anyway.)
+
+If Not Exists amirfb.card
+  Echo "Can't find amirfb.card next to me -- run this from inside the"
+  Echo "AmiRFB-test drawer: cd to it, then  Execute Install"
+  Quit 10
+EndIf
+
+Echo "AmiRFB test install"
+Echo ""
+
+; 1. The driver -> Libs:Picasso96/  (P96 scans this at boot)
+If Not Exists Libs:Picasso96
+  Echo "Creating Libs:Picasso96 ..."
+  MakeDir Libs:Picasso96
+EndIf
+Echo "Copying amirfb.card -> Libs:Picasso96/"
+Copy >NIL: amirfb.card Libs:Picasso96/amirfb.card CLONE
+
+; 2. The mode list -> Devs:Picasso96Settings (back up any existing one --
+;    another board's settings would otherwise be clobbered).
+If Exists Devs:Picasso96Settings
+  Echo "Note: an existing Devs:Picasso96Settings was found;"
+  Echo "backing it up to Devs:Picasso96Settings.amirfb-bak"
+  Copy >NIL: Devs:Picasso96Settings Devs:Picasso96Settings.amirfb-bak CLONE
+EndIf
+Echo "Copying Picasso96Settings -> Devs:Picasso96Settings"
+Copy >NIL: Picasso96Settings Devs:Picasso96Settings CLONE
+
+; 3. Optional: make Workbench boot straight onto the amirfb 800x600 mode.
+Ask "Also set Workbench to boot onto amirfb 800x600 (ScreenMode.prefs)?"
+If WARN
+  If Not Exists ENVARC:Sys
+    MakeDir ENVARC:Sys
+  EndIf
+  Copy >NIL: ScreenMode.prefs ENVARC:Sys/ScreenMode.prefs CLONE
+  Echo "Installed. Undo later by deleting ENVARC:Sys/ScreenMode.prefs."
+EndIf
+
+Echo ""
+Echo "Done -- reboot for the driver to be picked up."
+Echo "After reboot: if you chose the boot option it comes up on amirfb,"
+Echo "otherwise open Prefs/ScreenMode and pick a 'uaegfx' mode. Then"
+Echo "point a VNC client at this machine's IP on port 5900."

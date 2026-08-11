@@ -36,6 +36,11 @@ Prerequisites (assumed already set up on your end)
 
 Install
 -------
+  Quick path: from a Shell, cd into this drawer and run `Execute Install`
+  -- it does steps 1-2 below (and offers step 4's boot-onto-800x600). It's
+  a plain test script, not a real installer; the manual steps are here too
+  if you'd rather do it yourself or see exactly what it touches.
+
   1. Copy amirfb.card to Libs:Picasso96/
   2. Copy Picasso96Settings to Devs:Picasso96Settings (if you already
      have a Devs:Picasso96Settings from another board, don't overwrite
