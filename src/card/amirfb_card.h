@@ -77,6 +77,13 @@
  * under the 15 bits this leaves them. */
 extern ULONG g_amirfb_active_geometry;
 
+/* issue #62: 0 until the board is first drawn to since load; the RFB
+ * server shows the idle "no Amiga screen active" splash while it's 0.
+ * Set by SetGC and the render hooks, read by the server task -- same
+ * resident-global pattern as g_amirfb_active_geometry. Defined in
+ * amirfb_card.c. */
+extern UWORD g_amirfb_board_active;
+
 #define AMIRFB_GEOMETRY_CLUT_BIT 0x8000u
 
 #define AMIRFB_PACK_GEOMETRY(w, h, bpp) \

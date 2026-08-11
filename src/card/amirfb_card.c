@@ -173,6 +173,18 @@ char g_amirfb_password[AMIRFB_PASSWORD_MAXLEN + 1];
 ULONG g_amirfb_active_geometry =
     AMIRFB_PACK_GEOMETRY(AMIRFB_DEFAULT_WIDTH, AMIRFB_DEFAULT_HEIGHT, 2);
 
+/* issue #62: 0 until the board has been drawn to for the first time since
+ * load -- set to 1 by SetGC and by every render hook (the same call sites
+ * that capture active geometry). While 0, the shadow framebuffer is just
+ * the MEMF_CLEAR-zeroed arena (a black screen), so the RFB server shows
+ * the "no Amiga screen active" splash instead, to tell a connecting user
+ * the driver is alive and idle rather than hung. A plain resident global
+ * read by the server task, same pattern/rationale as
+ * g_amirfb_active_geometry above (issue #52). Never reset to 0: once a
+ * screen has ever opened, real content (even if a later-closed screen
+ * left it black) is more honest than reverting to the splash. */
+UWORD g_amirfb_board_active;
+
 /* rtg.library's lib_Version, captured in InitCard (0 until then / if not
  * found). Some BoardInfo vector *parameters* only exist from specific P96
  * releases (iComp wiki version table, issue #20) -- on older cores the
@@ -559,6 +571,7 @@ static void AmirfbSetGC(struct BoardInfo *bi __asm("a0"),
          * both depths now, so dimensions alone can't). */
         g_amirfb_active_geometry =
             AMIRFB_PACK_GEOMETRY(mi->Width, mi->Height, mi->Depth <= 8 ? 1 : 2);
+        g_amirfb_board_active = 1;   /* issue #62: a mode is being activated */
     }
 }
 
@@ -981,6 +994,12 @@ static void amirfb_capture_active_geometry(struct BoardInfo *bi, struct RenderIn
 
     if (ri->Memory != (APTR)bi->MemoryBase || ri->BytesPerRow <= 0)
         return;
+
+    /* issue #62: a real render op landed on our framebuffer -- the board
+     * is no longer idle. Set here (after the "is this our board?" guard,
+     * before the geometry-match early-return below) so it flips on the
+     * very first draw regardless of whether geometry needs updating. */
+    g_amirfb_board_active = 1;
 
     /* issue #58: DEMOTED to a fallback. AmirfbSetGC is now the primary
      * geometry/depth source (the ZZ9000 driver's pattern -- its SetGC

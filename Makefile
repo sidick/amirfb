@@ -23,7 +23,8 @@ M68K_CFLAGS ?= -std=c99 -O2 -Wall -mcpu=68020 -noixemul -Iinclude/p96sdk -Isrc/r
 AMIRFB_VERSION := 0.1
 
 RFB_SRCS  := src/rfb/rfb_pixfmt.c src/rfb/rfb_encode.c src/rfb/rfb_session.c \
-             src/rfb/dirty_queue.c src/rfb/tile_hash.c src/rfb/rfb_des.c
+             src/rfb/dirty_queue.c src/rfb/tile_hash.c src/rfb/rfb_des.c \
+             src/rfb/rfb_splash.c
 CARD_SRCS := src/card/libstart.S src/card/amirfb_card.c src/amiga/rfb_server.c \
              src/card/libc_compat.c
 
@@ -67,6 +68,7 @@ test: | $(BUILD)/.dir
 	$(CC) $(CFLAGS) $(RFB_SRCS) tests/host/test_tile_hash.c -o $(BUILD)/test_tile_hash
 	$(CC) $(CFLAGS) $(RFB_SRCS) tests/host/test_des.c -o $(BUILD)/test_des
 	$(CC) $(CFLAGS) $(RFB_SRCS) tests/host/test_hextile.c -o $(BUILD)/test_hextile
+	$(CC) $(CFLAGS) $(RFB_SRCS) tests/host/test_splash.c -o $(BUILD)/test_splash
 	$(CC) $(CFLAGS) $(RFB_SRCS) tests/host/loopback_server.c -o $(BUILD)/loopback_server
 	$(BUILD)/test_rfb
 	$(BUILD)/test_session
@@ -74,6 +76,7 @@ test: | $(BUILD)/.dir
 	$(BUILD)/test_tile_hash
 	$(BUILD)/test_des
 	$(BUILD)/test_hextile
+	$(BUILD)/test_splash
 	python3 tests/host/loopback_test.py $(BUILD)/loopback_server
 
 # --- Local-only Copperline integration test (P1.4, issue #4) ---
@@ -110,11 +113,12 @@ card: version-header | $(BUILD)/.dir
 	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/dirty_queue.c -o $(BUILD)/dirty_queue.o
 	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/tile_hash.c -o $(BUILD)/tile_hash.o
 	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/rfb_des.c -o $(BUILD)/rfb_des.o
+	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/rfb_splash.c -o $(BUILD)/rfb_splash.o
 	$(M68K_CC) $(LIBLDFLAGS) -Iinclude/p96sdk -o $(BUILD)/amirfb.card \
 		$(BUILD)/libstart.o $(BUILD)/amirfb_card.o $(BUILD)/rfb_server.o \
 		$(BUILD)/rfb_pixfmt.o $(BUILD)/rfb_encode.o $(BUILD)/rfb_session.o \
 		$(BUILD)/dirty_queue.o $(BUILD)/tile_hash.o $(BUILD)/rfb_des.o \
-		$(BUILD)/libc_compat.o -ldebug
+		$(BUILD)/rfb_splash.o $(BUILD)/libc_compat.o -ldebug
 
 # --- Same, via the pinned Docker toolchain (no local install needed) ---
 card-docker:

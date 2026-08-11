@@ -38,6 +38,7 @@
 #include "../rfb/rfb_proto.h"
 #include "../rfb/rfb_pixfmt.h"
 #include "../rfb/rfb_encode.h"
+#include "../rfb/rfb_splash.h"
 #include "../rfb/rfb_session.h"
 #include "../rfb/dirty_queue.h"
 #include "../rfb/tile_hash.h"
@@ -251,6 +252,10 @@ struct conn {
                                * read as width/height (issue #11: the same
                                * resolution exists at both depths, so this
                                * is not derivable from dimensions). */
+    int showing_splash;       /* issue #62: last frame sent this client was
+                               * the idle splash, not real content -- so
+                               * when the board goes active we know to
+                               * resend a real full-frame baseline. */
 };
 
 static int sock_write(void *ctx, const uint8_t *buf, size_t len)
@@ -711,8 +716,55 @@ static void amirfb_maybe_send_cursor(struct conn *c)
         amirfb_send_cursor_rect(c);
 }
 
+/* issue #62: the idle "no Amiga screen active" splash, sent as one Raw
+ * full-frame message instead of the (black) shadow buffer while
+ * g_amirfb_board_active is still 0. Rendered a row at a time from
+ * rfb_splash_render_row (native big-endian R5G6B5), then either sent raw
+ * (R5G6B5 client) or converted per-row to the client's format -- same
+ * two-branch shape as amirfb_send_shadow_rect. Always full-screen at the
+ * connection's current (default) geometry; no cursor, no vsync bump (this
+ * isn't real display content). Static row buffers, matching every other
+ * send buffer in this file (stack is the 8KB NP_StackSize process stack). */
+static void amirfb_send_splash(struct conn *c)
+{
+    static uint8_t splash_row[AMIRFB_MAX_WIDTH * 2];   /* native R5G6B5 */
+    static uint8_t conv_row[AMIRFB_MAX_WIDTH * 4];     /* worst-case 32bpp */
+    uint8_t hdr4[4];
+    uint8_t rhdr[RFB_RECT_HEADER_LEN];
+    uint16_t w = c->width, h = c->height;
+    size_t bytespp = rfb_pixfmt_bytespp(&c->pixfmt);
+    int native = rfb_pixfmt_is_r5g6b5(&c->pixfmt);
+    uint16_t y;
+
+    if (sock_write(c, hdr4, rfb_write_update_header(hdr4, 1)) < 0)
+        return;
+    if (sock_write(c, rhdr, rfb_write_rect_header(rhdr, 0, 0, w, h, RFB_ENC_RAW)) < 0)
+        return;
+
+    for (y = 0; y < h; y++) {
+        rfb_splash_render_row(y, w, h, splash_row);
+        if (native) {
+            if (sock_write(c, splash_row, (size_t)w * 2) < 0)
+                return;
+        } else {
+            rfb_pixfmt_convert_row(splash_row, w, &c->pixfmt, conv_row);
+            if (sock_write(c, conv_row, (size_t)w * bytespp) < 0)
+                return;
+        }
+    }
+}
+
 static void amirfb_send_full_frame(struct conn *c)
 {
+    /* issue #62: no real screen has opened on the board yet -- show the
+     * idle splash rather than the black cleared arena, so a connecting
+     * user can tell the driver is alive and waiting. */
+    if (!g_amirfb_board_active) {
+        amirfb_send_splash(c);
+        c->showing_splash = 1;
+        return;
+    }
+    c->showing_splash = 0;
     amirfb_send_content(c, 0, 0, c->width, c->height);
     amirfb_maybe_send_cursor(c);
     g_amirfb_vsync_generation++;
@@ -1556,6 +1608,7 @@ static int serve_connection(int fd)
     c.pending_incremental = 0;
     c.first_update_pending = 1;
     c.cursor_generation_sent = 0;
+    c.showing_splash       = 0;
     c.cursor_supported     = 0;
     /* These three were previously left as stack garbage until the
      * client's SetEncodings message is processed (on_encodings sets
@@ -1654,6 +1707,24 @@ static int serve_connection(int fd)
          * everywhere as changed). See amirfb_handle_mode_switch (issue #13). */
         if (amirfb_handle_mode_switch(&c, &sess) < 0)
             break;
+
+        /* issue #62: the board just went active while this client is still
+         * on the idle splash. If the newly-activated mode differs in
+         * geometry, amirfb_handle_mode_switch above already announced the
+         * resize and sent a real full frame (clearing showing_splash). If
+         * it's the SAME geometry as the splash (the default 800x600), that
+         * returned early, so drop the splash here: re-prime the tile-hash
+         * baseline to the now-real content and clear the dirty queue (so
+         * the client gets ONE clean full frame, not the splash followed by
+         * a scatter of incremental dirty rects racing against it), then
+         * resend. */
+        if (c.showing_splash && g_amirfb_board_active) {
+            dirty_queue_init(&g_dirty_queue);
+            tile_hash_scan(g_framebuffer, (size_t)c.width * c.native_bpp,
+                          c.width, c.height, g_tile_hashes, NULL, NULL);
+            DateStamp(&last_tile_scan);
+            amirfb_send_full_frame(&c);   /* board_active -> real content, clears flag */
+        }
 
         /* Tile-hash scan for direct CPU writes under LockBitMap, which no
          * render-vector hook can observe at all (confirmed live: opening
