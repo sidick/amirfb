@@ -69,8 +69,25 @@ struct IntuitionBase *IntuitionBase;
 struct Library *KeymapBase;
 
 #define AMIRFB_RFB_PORT     5900
-#define AMIRFB_BSDSOCKET_RETRIES  30   /* ~30s at 1s/try: stack may not be
-                                        * up yet this early in boot */
+
+/* issue #42: bsdsocket.library open retries INDEFINITELY, not for a fixed
+ * budget. A real TCP stack (Roadshow/AmiTCP/Miami) is very often brought
+ * up manually or late in the startup-sequence -- minutes after the driver
+ * spawns this process, not seconds -- and a headless machine has no way
+ * to signal "try again", so a bounded budget that gave up and exited the
+ * process (the old 30x1s behaviour) meant a full reboot to recover. This
+ * process is designed to run for the machine's whole lifetime anyway (it
+ * pins the library open and its accept loop never exits), so waiting
+ * indefinitely for the stack fits that contract rather than fighting it.
+ *
+ * Backoff: start at 1s, double up to a AMIRFB_BSDSOCKET_RETRY_MAX_TICKS
+ * cap, so a stack that appears quickly is picked up within ~1s but a
+ * machine that simply never gets networking isn't spinning OpenLibrary
+ * every second forever. A serial line is logged once per escalation
+ * (KPrintF) so `it's waiting for the stack` is diagnosable, without
+ * spamming every retry. */
+#define AMIRFB_BSDSOCKET_RETRY_MIN_TICKS  50    /* 1s (TICKS_PER_SECOND) */
+#define AMIRFB_BSDSOCKET_RETRY_MAX_TICKS  1500  /* 30s cap */
 
 /* g_framebuffer, g_dirty_queue and g_tile_hashes (below) are plain
  * globals rather than bi->CardData fields -- deliberate, not an
@@ -1737,7 +1754,7 @@ static int serve_connection(int fd)
 void AmirfbServerTask(void)
 {
     int lfd = -1;
-    int tries;
+    LONG retry_ticks = AMIRFB_BSDSOCKET_RETRY_MIN_TICKS;
     int one = 1;
     int consecutive_auth_failures = 0;
     struct sockaddr_in addr;
@@ -1769,14 +1786,20 @@ void AmirfbServerTask(void)
                 "dirty updates only get noticed when the client's own next "
                 "request happens to arrive, not promptly\n");
 
-    for (tries = 0; tries < AMIRFB_BSDSOCKET_RETRIES && !SocketBase; tries++) {
+    /* Retry forever (issue #42) -- see AMIRFB_BSDSOCKET_RETRY_*_TICKS. */
+    while (!SocketBase) {
         SocketBase = OpenLibrary((STRPTR)"bsdsocket.library", 4);
-        if (!SocketBase)
-            Delay(50);   /* 1 second (50 ticks) */
-    }
-    if (!SocketBase) {
-        KPrintF((CONST_STRPTR)"amirfb: AmirfbServerTask: bsdsocket.library never opened\n");
-        return;          /* no TCP/IP stack ever came up -- give up quietly */
+        if (SocketBase)
+            break;
+        KPrintF((CONST_STRPTR)"amirfb: AmirfbServerTask: bsdsocket.library not "
+                "available yet, waiting %ld ticks (no TCP/IP stack up yet?)\n",
+                (LONG)retry_ticks);
+        Delay((ULONG)retry_ticks);
+        if (retry_ticks < AMIRFB_BSDSOCKET_RETRY_MAX_TICKS) {
+            retry_ticks *= 2;
+            if (retry_ticks > AMIRFB_BSDSOCKET_RETRY_MAX_TICKS)
+                retry_ticks = AMIRFB_BSDSOCKET_RETRY_MAX_TICKS;
+        }
     }
 
     /* Non-fatal if this fails: pointer injection just won't do anything
