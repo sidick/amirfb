@@ -49,6 +49,33 @@ default `make test`/CI.
 AMIRFB_COPPERLINE_CONFIG=/path/to/copperline.local.toml make test-target
 ```
 
+**Why `run_copperline_test.py` doesn't rely on the guest's own auto-install
+hook for freshness (2026-08-11):** narrowed down live to a real Copperline
+bug -- a guest `Copy`/`Delete` against a file P96's `rtg.library` has
+`LoadSeg`'d as a resident AUTOINIT library during the *same* boot (exactly
+what `amirfb.card` is, loaded early during `InitCard`) silently no-ops:
+no error, but the host file is left byte-for-byte unchanged, so the guest
+session keeps quietly running whatever build was already on disk. A range
+of narrower cases -- plain existing-file overwrite on a fresh
+`[[filesys]]` mount, the same `Libs/Picasso96/` directory but a file
+nothing ever loaded, cross-process host-side replacement, even opening
+and fully reading the real 26KB multi-hunk binary earlier in the same
+boot -- were all confirmed working correctly; it's specific to a file
+still `LoadSeg`-resident when the overwrite is attempted. `tests/
+copperline/_common.py`'s `install_card_from_host()` sidesteps this
+entirely: it writes `build/amirfb.card` straight onto the `Workbench`
+mount's own `Libs/Picasso96/amirfb.card` from the host, before Copperline
+(and therefore `rtg.library`) ever starts, so the file is never resident
+before the fresh copy lands. `run_copperline_test.py` and `tests/
+copperline/issue54_menu_delay.py` both call this automatically -- no
+setup needed beyond the two mounts above. The guest's own boot-time
+`Copy` hook in `startup.script` still runs too (harmless under
+Copperline: since the host already installed the right content before
+boot, the hook's own no-op doesn't matter anymore) and remains the only
+mechanism for interactive amiberry sessions, which have no equivalent
+host-side pre-boot step and (per available evidence) don't share this
+Copperline-specific bug.
+
 `AMIRFB_COPPERLINE_BIN` overrides the `copperline` binary if it isn't on
 `PATH` (`brew install copperline`).
 

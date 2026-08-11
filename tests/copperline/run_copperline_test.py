@@ -48,6 +48,9 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _common import install_card_from_host  # noqa: E402
+
 RFB_PORT = 5900
 FB_W, FB_H = 800, 600
 BOOT_TIMEOUT_S = 90
@@ -156,6 +159,8 @@ def main():
               f"`brew install copperline` or override with "
               f"AMIRFB_COPPERLINE_CTL_BIN)")
         return 0
+
+    install_card_from_host(config)
 
     control_info_fd, control_info_path = tempfile.mkstemp(prefix="copperline-ctl-")
     os.close(control_info_fd)

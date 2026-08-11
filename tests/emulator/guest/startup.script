@@ -1,6 +1,25 @@
 ; amirfb guest startup hook -- executed from S:User-Startup when the repo
 ; is mounted as Source: (see install-hook.script). Keep boot-safe: nothing
 ; here may block or fail the boot.
+;
+; KNOWN ISSUE under Copperline (confirmed live, 2026-08-11, narrowed down
+; further the same day): this Copy silently no-ops -- no error, host file
+; byte-for-byte unchanged -- specifically when LIBS:Picasso96/amirfb.card
+; is already resident, LoadSeg'd by P96's rtg.library during this same
+; boot's InitCard (exactly what amirfb.card always is by the time
+; User-Startup runs). Plain existing-file overwrite is NOT the trigger --
+; confirmed working fine for files nothing has LoadSeg'd, including the
+; real 26KB binary opened/fully read first. No working in-script
+; workaround exists for a file already resident this boot; there's no
+; guest-side operation left untried that reaches the host in that case.
+; tests/copperline/run_copperline_test.py and issue54_menu_delay.py don't
+; rely on this hook for freshness at all anymore -- they write
+; build/amirfb.card straight onto the host disk before Copperline even
+; starts (_common.py's install_card_from_host()), so the file is never
+; resident before the fresh copy lands. This Copy stays here as the only
+; mechanism for interactive amiberry sessions (no host-side pre-boot step
+; there) and is harmless under Copperline now: the host has usually
+; already installed the same content, so its own no-op doesn't matter.
 If EXISTS Source:build/amirfb.card
   Copy >NIL: Source:build/amirfb.card LIBS:Picasso96/amirfb.card
   Echo "amirfb: installed fresh amirfb.card from Source:build"
@@ -30,4 +49,35 @@ EndIf
 If EXISTS Source:build/out/diag-screens.flag
   Wait 10
   Source:build/screens >Source:build/out/screens.txt
+EndIf
+
+; Opt-in: start AmiPilotServer's TCP transport for live cross-project
+; investigations (issue #54) -- only when both the flag file and the
+; sibling amipilot checkout (mounted as AmiPilot: -- see
+; tests/copperline/issue54.local.toml) are present. AmiPilot: itself
+; won't exist on a plain amirfb-only boot (interactive amiberry
+; sessions, tests/copperline/copperline.local.toml), so this is doubly
+; guarded and inert there. TCPPORT chosen to not collide with our own
+; RFB port (5900) or amipilot's own test-suite ports (1236/1237).
+;
+; NOTE (2026-08-11): two independent guest bsdsocket.library listeners
+; under Copperline's --hostsocket-net host (this one + amirfb's own RFB
+; port) didn't serve independently in live testing -- AmiPilotServer
+; connected fine, but amirfb's RFB handshake then hung indefinitely, even
+; on a fresh boot with no prior probe connection at all. NOT a Copperline
+; bug, though: Simon added a Copperline test case for exactly this
+; (two simultaneous hostsocket-net-host listeners) and it passes there,
+; so the real cause is still open -- something in amirfb's own RFB
+; server, AmiPilotServer, or how the two interact, not confirmed which.
+; Don't debug around this from the amirfb side again without re-testing
+; first (e.g. routing AmiPilotServer over the SERIAL transport instead --
+; tried, but that transport shares the guest's one physical serial port
+; with amirfb.card's own KPrintF debug output and needs a specially-built
+; KPrintF-silenced amirfb.card to avoid corrupting the wire protocol,
+; which is worse). Needs a fresh live-test session to actually isolate.
+If EXISTS Source:build/out/amipilot-server.flag
+  If EXISTS AmiPilot:build/AmiPilotServer
+    Run >NIL: AmiPilot:build/AmiPilotServer TCP TCPPORT=1238
+    Echo "amirfb: AmiPilotServer TCP started on 1238 for issue #54 investigation"
+  EndIf
 EndIf
