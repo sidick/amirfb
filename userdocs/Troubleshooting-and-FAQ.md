@@ -70,6 +70,13 @@ attempts by 3 seconds each.
 
 ## Current limitations (honest list)
 
+- **One RTG board at a time.** AmiRFB is only supported as the machine's
+  sole Picasso96 board. It borrows the `uaegfx` board identity (needed
+  for P96 to attach screen modes at all), so running it alongside
+  another P96 board — especially an emulated uaegfx board under
+  UAE/amiberry — can attach the wrong settings to the wrong board, and
+  the installer's `Picasso96Settings` replaces any other board's modes.
+  Untested and unsupported; disable the emulator's built-in RTG board.
 - **One VNC client at a time** (a shared-session request is accepted but
   treated as exclusive).
 - **No clipboard synchronisation** in either direction, and **no scroll

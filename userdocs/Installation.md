@@ -38,6 +38,16 @@ hand:
 If you manage your system by hand rather than running the script, the
 table above is the complete recipe.
 
+> **One RTG board at a time.** AmiRFB as the machine's only Picasso96
+> board is the supported configuration. Running it alongside another
+> P96 board — in particular an emulated `uaegfx` board under
+> UAE/amiberry — is untested: AmiRFB borrows uaegfx's board identity,
+> so P96 can associate the wrong settings with the wrong board, and the
+> install script replaces `Devs:Picasso96Settings` outright, which
+> discards any other board's modes (your original is kept as
+> `Devs:Picasso96Settings.amirfb-bak`). In an emulator, disable the
+> built-in RTG board when using AmiRFB.
+
 ## Reboot
 
 **Reboot after installing.** Picasso96 loads `.card` drivers and runs
