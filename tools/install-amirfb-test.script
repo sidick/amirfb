@@ -95,5 +95,5 @@ EndIf
 Echo ""
 Echo "Done -- reboot for the driver to be picked up."
 Echo "After reboot: if you chose the boot option it comes up on amirfb,"
-Echo "otherwise open Prefs/ScreenMode and pick a 'uaegfx' mode. Then"
+Echo "otherwise open Prefs/ScreenMode and pick an 'AmiRFB:' mode. Then"
 Echo "point a VNC client at this machine's IP on port 5900."

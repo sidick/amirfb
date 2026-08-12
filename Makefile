@@ -35,7 +35,7 @@ DOCKER      ?= docker
 DOCKER_USER := --user "$(shell id -u):$(shell id -g)"
 AMIGA_GCC_IMAGE ?= ghcr.io/sidick/amiga-dev:1
 
-.PHONY: all test card card-docker test-lha version-header clean build test-host test-target lint
+.PHONY: all test card card-docker test-lha version-header clean build test-host test-target lint guide
 
 all: test
 
@@ -149,6 +149,13 @@ test-lha: card-docker
 		AmiRFB-test/Picasso96Settings AmiRFB-test/README.txt \
 		AmiRFB-test/Install AmiRFB-test/AmiRFBMon.info"
 	@echo "Wrote $(DIST_LHA)"
+
+# --- guide: AmigaGuide user documentation, generated from userdocs/ -------
+# userdocs/ is the single source of truth for user docs (built as the
+# MkDocs site, see mkdocs.yml); this converts it for on-Amiga reading
+# (MultiView/AmigaGuide). Same method as sibling project amipilot.
+guide: | $(BUILD)/.dir
+	python3 tools/docs2guide.py userdocs $(BUILD)/AmiRFB.guide
 
 clean:
 	rm -rf $(BUILD)

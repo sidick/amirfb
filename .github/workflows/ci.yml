@@ -22,6 +22,14 @@ name: CI
 # image.
 #
 # run-lint: off. No static/style checks defined for this project yet.
+#
+# docs-build stays a local job, not folded into build-test.yml: it's a
+# rot-prevention check (strict MkDocs build + AmigaGuide conversion) that
+# doesn't fit any of the five verbs cleanly, and the shared workflow has no
+# hook for an extra per-project job. The real docs publish (docs.yml,
+# mike-based) only runs on a release tag or manual dispatch; this job's job
+# is purely to keep the site from silently rotting in between. Same split
+# as sibling project amipilot's ci.yml.
 on:
   push:
     branches: [main]
@@ -33,3 +41,18 @@ jobs:
     with:
       run-test-target: false
       run-lint: false
+
+  docs-build:
+    name: Docs site + AmigaGuide build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+      - name: Install docs toolchain
+        run: pip install -r tools/docs-requirements.txt
+      - name: Strict MkDocs build
+        run: mkdocs build --strict
+      - name: AmigaGuide conversion
+        run: make guide

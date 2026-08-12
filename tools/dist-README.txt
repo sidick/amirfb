@@ -133,9 +133,12 @@ Headless machines: FakeNativeModes
 
 Connect
 -------
-  Point any VNC client at <the Amiga's IP address>:5900. No
-  authentication is implemented yet -- don't expose this port outside
-  a network you trust.
+  Point any VNC client at <the Amiga's IP address>:5900. By default no
+  password is required; to require one, un-parenthesise the
+  (PASSWORD=changeme) ToolType on Devs:Monitors/AmiRFBMon's icon, set
+  your own value, and reboot (standard VNC authentication -- only the
+  first 8 characters count). Even with a password the session isn't
+  encrypted, so don't expose this port outside a network you trust.
 
   Known rough edges in this build:
   - 18 fixed modes only (the resolutions above, each at 16-bit and
