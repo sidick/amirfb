@@ -17,6 +17,7 @@ to come (`make test-lha` builds a shareable test archive meanwhile).
   AmigaGuide version)
 - Design: [docs/proposal.md](docs/proposal.md)
 - Plan: [docs/implementation-plan.md](docs/implementation-plan.md)
+- Licence: [BSD 2-Clause](LICENSE) (third-party attributions in [NOTICE](NOTICE))
 
 ## Layout
 

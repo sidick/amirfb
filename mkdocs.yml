@@ -13,7 +13,7 @@ site_url: https://sidick.github.io/amirfb/
 repo_url: https://github.com/sidick/amirfb
 repo_name: sidick/amirfb
 edit_uri: edit/main/userdocs/
-copyright: AmiRFB — remote desktop for headless Amigas. © Simon Dick.
+copyright: AmiRFB — remote desktop for headless Amigas. BSD 2-Clause.
 
 docs_dir: userdocs
 

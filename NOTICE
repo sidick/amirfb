@@ -2,6 +2,10 @@ AmiRFB — P96 network display driver (VNC/RFB server)
 
 Copyright 2026 Simon Dick
 
+Licensed under the BSD 2-Clause License — see the LICENSE file.
+The attributions below cover third-party material vendored into this
+repository.
+
 ------------------------------------------------------------------------
 Attribution — Picasso96 developer SDK (CC-BY 4.0)
 ------------------------------------------------------------------------

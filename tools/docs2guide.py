@@ -294,7 +294,7 @@ def main():
         '@database AmiRFB',
         '@$VER: AmiRFB.guide %s (%s)' % (ver, vdate),
         '@author Simon Dick',
-        '@(c) Simon Dick; https://github.com/sidick/amirfb',
+        '@(c) BSD 2-Clause; https://github.com/sidick/amirfb',
         '@width %d' % (WIDTH + 2),
         '',
     ]
