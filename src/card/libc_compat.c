@@ -33,11 +33,30 @@ void *memcpy(void *dst, const void *src, size_t n)
     return dst;
 }
 
+/* Longword-chunked (issue #73): the plain byte loop ran on every render
+ * hook's memset(&rec, ...) and the cursor poller's mask clear -- ~4x the
+ * memory operations needed. Align to 4, store ULONGs, byte tail; tiny
+ * fills skip straight to the byte loop. */
 void *memset(void *dst, int c, size_t n)
 {
     unsigned char *d = dst;
+    unsigned char b = (unsigned char)c;
+
+    if (n >= 8) {
+        unsigned long v = b;
+        v |= v << 8;
+        v |= v << 16;
+        while (((unsigned long)d & 3) != 0) {
+            *d++ = b;
+            n--;
+        }
+        for (; n >= 4; n -= 4) {
+            *(unsigned long *)(void *)d = v;
+            d += 4;
+        }
+    }
     while (n--)
-        *d++ = (unsigned char)c;
+        *d++ = b;
     return dst;
 }
 

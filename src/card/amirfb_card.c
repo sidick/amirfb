@@ -1192,10 +1192,34 @@ static void amirfb_capture_active_geometry(struct BoardInfo *bi, struct RenderIn
  * conversion here (per-connection pixfmt conversion happens later, at
  * RFB send time, in rfb_server.c).
  *
- * memcmp-gated against the last-captured copy so AmirfbServerUpdateCursor
- * (a Disable()/Enable() critical section) is only called on a genuine
- * change, not on every single render-hook invocation -- most of which
- * leave the pointer's shape/hotspot untouched.
+ * issue #73: gated TWICE before any real work, because this runs inside
+ * the Amiga's own rendering path (every FillRect/BlitRect/etc hook calls
+ * it synchronously) and the old shape -- 192-byte memset + full per-pixel
+ * mask/pixel rebuild + two memcmps, on EVERY hook call, just to usually
+ * conclude "unchanged" -- taxed every single render op:
+ *
+ *   1. A rate gate: only every AMIRFB_CURSOR_POLL_EVERYth call proceeds
+ *      at all (a shape change surfacing a few render ops late is
+ *      invisible in practice -- pointer changes accompany bursts of
+ *      redraws, and this polling was always opportunistic, not
+ *      event-driven; there IS no per-change callback on a soft-sprite
+ *      board, see above).
+ *   2. A single-pass probe hash over the live MouseImageBuffer +
+ *      MouseChunky (plus the dims/hotspot fields): one read pass, no
+ *      writes, no staging copy -- same rotate-xor-plus-multiply shape and
+ *      collision reasoning as tile_hash.c's issue-#72 hash (a colliding
+ *      change just means the cursor updates on its NEXT change, never
+ *      corruption). Only a probe mismatch pays for the full mask/pixel
+ *      rebuild and the Disable()/Enable'd AmirfbServerUpdateCursor push.
+ *
+ * The probe hash replaces the old last_mask/last_pixels shadow copies and
+ * their memcmps entirely (~3.3KB of BSS gone): the probe is a pure
+ * function of exactly the bytes the rebuild reads, so probe-equal implies
+ * content-equal (modulo the accepted collision case). The buffers are
+ * live and unlocked, so a change landing between probe and rebuild can
+ * store a pre-change hash against post-change content -- next gated poll
+ * sees a mismatch and re-captures; self-healing, same staleness contract
+ * as the tile-hash scan.
  *
  * `mask`/`pixels` are `static`, NOT stack locals, deliberately -- this is
  * called from deep within the render-hook call chain (Intuition's own
@@ -1209,10 +1233,25 @@ static void amirfb_capture_active_geometry(struct BoardInfo *bi, struct RenderIn
  * stack rather than a clean crash. Same rationale as hex_encode_tile's
  * own `static uint16_t snapshot[]` in rfb_encode.c. Not reentrant, but
  * this is single-threaded call-hook context, same as that precedent. */
+#define AMIRFB_CURSOR_POLL_EVERY 16
+
+static ULONG amirfb_probe_hash(const UBYTE *p, ULONG n, ULONG h)
+{
+    if (((ULONG)p & 3) == 0) {
+        for (; n >= 4; n -= 4) {
+            h = ((h << 5) | (h >> 27)) ^ *(const ULONG *)(const void *)p;
+            p += 4;
+        }
+    }
+    for (; n > 0; n--)
+        h = ((h << 5) | (h >> 27)) ^ *p++;
+    return h * 16777619UL;
+}
+
 static void amirfb_poll_cursor(struct BoardInfo *bi)
 {
-    static UBYTE last_mask[AMIRFB_CURSOR_MASK_BYTES];
-    static UWORD last_pixels[AMIRFB_CURSOR_MAX_PIXELS];
+    static UWORD poll_gate;
+    static ULONG last_probe;
     static UWORD last_width, last_height;
     static UBYTE last_hotspot_x, last_hotspot_y;
     static int have_last;
@@ -1220,7 +1259,12 @@ static void amirfb_poll_cursor(struct BoardInfo *bi)
     static UBYTE mask[AMIRFB_CURSOR_MASK_BYTES];
     static UWORD pixels[AMIRFB_CURSOR_MAX_PIXELS];
     UWORD width, height;
+    ULONG probe;
     size_t mask_row_bytes, row, col;
+
+    if (++poll_gate < AMIRFB_CURSOR_POLL_EVERY)
+        return;
+    poll_gate = 0;
 
     width  = bi->MouseWidth;
     height = bi->MouseHeight;
@@ -1239,6 +1283,16 @@ static void amirfb_poll_cursor(struct BoardInfo *bi)
     if (AMIRFB_GEOMETRY_BPP(g_amirfb_active_geometry) == 1)
         return;
 
+    probe = amirfb_probe_hash(bi->MouseImageBuffer,
+                              (ULONG)width * height * AMIRFB_BYTESPERPIXEL,
+                              2166136261u);
+    probe = amirfb_probe_hash(bi->MouseChunky, (ULONG)width * height, probe);
+
+    if (have_last && width == last_width && height == last_height &&
+        bi->MouseXOffset == last_hotspot_x && bi->MouseYOffset == last_hotspot_y &&
+        probe == last_probe)
+        return;
+
     memset(mask, 0, sizeof(mask));
     mask_row_bytes = ((size_t)width + 7) / 8;
     for (row = 0; row < height; row++) {
@@ -1254,12 +1308,6 @@ static void amirfb_poll_cursor(struct BoardInfo *bi)
         }
     }
 
-    if (have_last && width == last_width && height == last_height &&
-        bi->MouseXOffset == last_hotspot_x && bi->MouseYOffset == last_hotspot_y &&
-        memcmp(mask, last_mask, mask_row_bytes * height) == 0 &&
-        memcmp(pixels, last_pixels, (size_t)width * height * sizeof(UWORD)) == 0)
-        return;
-
     AmirfbServerUpdateCursor(width, height, (WORD)bi->MouseXOffset, (WORD)bi->MouseYOffset,
                              mask, pixels);
 
@@ -1267,8 +1315,7 @@ static void amirfb_poll_cursor(struct BoardInfo *bi)
     last_height     = height;
     last_hotspot_x  = bi->MouseXOffset;
     last_hotspot_y  = bi->MouseYOffset;
-    memcpy(last_mask, mask, mask_row_bytes * height);
-    memcpy(last_pixels, pixels, (size_t)width * height * sizeof(UWORD));
+    last_probe      = probe;
     have_last = 1;
 }
 
