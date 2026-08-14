@@ -80,6 +80,25 @@ void rfb_pixfmt_convert_row(const uint8_t *src, size_t npixels,
 uint32_t rfb_pixfmt_convert_clut_pixel(uint8_t index, const uint8_t clut[][3],
                                        const rfb_pixfmt *dst);
 
+/* issue #71: precompute all 256 possible rfb_pixfmt_convert_clut_pixel
+ * results for one (palette, dst format) pair into `lut`, so per-pixel
+ * CLUT conversion becomes a single table load instead of three 32-bit
+ * divisions -- the same memoisation already applied to the R5G6B5 path
+ * (see rebuild_pixfmt_lut in rfb_pixfmt.c), but keyed per palette, so
+ * the CALLER owns invalidation (rebuild when the palette or the client
+ * format changes) rather than this module guessing at it. */
+void rfb_pixfmt_build_clut_lut(const uint8_t clut[][3], const rfb_pixfmt *dst,
+                               uint32_t lut[256]);
+
+/* issue #71: convert npixels of 1-byte CLUT-indexed source through a LUT
+ * built by rfb_pixfmt_build_clut_lut for this same dst, packing into
+ * dst's wire format. out must hold npixels * rfb_pixfmt_bytespp(dst)
+ * bytes. The bpp/endianness dispatch happens once per call, not per
+ * pixel -- the CLUT counterpart of rfb_pixfmt_convert_row. */
+void rfb_pixfmt_convert_clut_row(const uint8_t *src, size_t npixels,
+                                 const rfb_pixfmt *dst, const uint32_t lut[256],
+                                 uint8_t *out);
+
 /* ServerInit message (§7.3.2): width, height, server pixel format, name.
  * Writes into out (which must hold RFB_SERVER_INIT_FIXED_LEN + name_len)
  * and returns the total length. */

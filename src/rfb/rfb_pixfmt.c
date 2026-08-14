@@ -161,6 +161,54 @@ uint32_t rfb_pixfmt_convert_clut_pixel(uint8_t index, const uint8_t clut[][3],
     return (r << dst->red_shift) | (g << dst->green_shift) | (b << dst->blue_shift);
 }
 
+void rfb_pixfmt_build_clut_lut(const uint8_t clut[][3], const rfb_pixfmt *dst,
+                               uint32_t lut[256])
+{
+    size_t i;
+    for (i = 0; i < 256; i++)
+        lut[i] = rfb_pixfmt_convert_clut_pixel((uint8_t)i, clut, dst);
+}
+
+void rfb_pixfmt_convert_clut_row(const uint8_t *src, size_t npixels,
+                                 const rfb_pixfmt *dst, const uint32_t lut[256],
+                                 uint8_t *out)
+{
+    size_t i;
+
+    switch (rfb_pixfmt_bytespp(dst)) {
+    case 1:
+        for (i = 0; i < npixels; i++)
+            out[i] = (uint8_t)lut[src[i]];
+        break;
+    case 2:
+        if (dst->big_endian) {
+            for (i = 0; i < npixels; i++)
+                rfb_put_u16(out + i * 2, (uint16_t)lut[src[i]]);
+        } else {
+            for (i = 0; i < npixels; i++) {
+                uint32_t v = lut[src[i]];
+                out[i * 2]     = (uint8_t)v;
+                out[i * 2 + 1] = (uint8_t)(v >> 8);
+            }
+        }
+        break;
+    default: /* 4 */
+        if (dst->big_endian) {
+            for (i = 0; i < npixels; i++)
+                rfb_put_u32(out + i * 4, lut[src[i]]);
+        } else {
+            for (i = 0; i < npixels; i++) {
+                uint32_t v = lut[src[i]];
+                out[i * 4]     = (uint8_t)v;
+                out[i * 4 + 1] = (uint8_t)(v >> 8);
+                out[i * 4 + 2] = (uint8_t)(v >> 16);
+                out[i * 4 + 3] = (uint8_t)(v >> 24);
+            }
+        }
+        break;
+    }
+}
+
 void rfb_pixfmt_pack_pixel(uint32_t v, const rfb_pixfmt *dst, uint8_t *o)
 {
     switch (rfb_pixfmt_bytespp(dst)) {

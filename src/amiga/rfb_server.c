@@ -512,20 +512,63 @@ static void amirfb_send_cursor_rect(struct conn *c)
  * under the proposal's 4MB-fast-minimum floor. */
 #define AMIRFB_ROW_BATCH_BYTES 16384
 
+/* issue #71: cached palette-index -> packed-client-pixel LUT for the
+ * CLUT send path below. rfb_pixfmt_convert_clut_pixel costs three 32-bit
+ * divisions per call -- per PIXEL, that's the exact pathology issue #66
+ * already fixed for the R5G6B5 path (~71us/pixel live-measured, almost
+ * all division) -- but per palette ENTRY, once per palette or format
+ * change, it's 256 calls total and irrelevant. So: rebuild only when
+ * g_amirfb_clut_generation (bumped by AmirfbServerUpdateClut under
+ * Disable) or the client's negotiated pixfmt changes, and let the
+ * per-pixel work in the send loop collapse to one table load.
+ *
+ * The generation is re-read inside the same Disable()/Enable() critical
+ * section that snapshots the palette, so the cached generation can never
+ * claim a NEWER palette than the bytes the LUT was actually built from;
+ * a bump landing just after only means one extra rebuild on the next
+ * rect (and the palette hook pushes a full-screen DIRTY_OP_PALETTE
+ * record anyway, so a resend at the new palette always follows).
+ *
+ * g_clut_lut_pixfmt is compared/stored with memcmp/memcpy over the whole
+ * struct: every pixfmt reaching here was built by memset-first
+ * constructors (rfb_pixfmt_r5g6b5/rfb_pixfmt_read), so padding bytes are
+ * always zero and whole-struct compare is exact. Its zeroed initial
+ * state (bits_per_pixel 0) can't match any client-negotiable format, so
+ * the first call always builds -- no separate "built" flag needed. */
+static uint32_t g_clut_lut[AMIRFB_CLUT_ENTRIES];
+static ULONG g_clut_lut_generation;
+static rfb_pixfmt g_clut_lut_pixfmt;
+
+static void amirfb_refresh_clut_lut(const rfb_pixfmt *pf)
+{
+    static uint8_t clut_snapshot[AMIRFB_CLUT_ENTRIES][3];
+    ULONG gen;
+
+    if (g_clut_lut_generation == g_amirfb_clut_generation &&
+        memcmp(pf, &g_clut_lut_pixfmt, sizeof(*pf)) == 0)
+        return;
+
+    Disable();
+    gen = g_amirfb_clut_generation;
+    CopyMem(g_amirfb_clut, clut_snapshot, (ULONG)sizeof(clut_snapshot));
+    Enable();
+
+    rfb_pixfmt_build_clut_lut(clut_snapshot, pf, g_clut_lut);
+    g_clut_lut_generation = gen;
+    memcpy(&g_clut_lut_pixfmt, pf, sizeof(*pf));
+}
+
 /* issue #11: CLUT-source path for amirfb_send_shadow_rect -- always a
- * per-pixel palette-lookup conversion into the client's true-colour
- * format (never raw passthrough, unlike the R5G6B5 case below: an index
- * byte on the wire means nothing to a client without our exact current
- * palette). Snapshots g_amirfb_clut once per rect, under Disable()/
- * Enable() (it's card-hook-writable, same rationale as every other
- * shared global here), rather than re-reading it per pixel -- keeps the
- * whole rect internally consistent even if a colour cycle updates the
- * palette mid-send, and is one cheap 768-byte copy either way. */
+ * palette-lookup conversion into the client's true-colour format (never
+ * raw passthrough, unlike the R5G6B5 case below: an index byte on the
+ * wire means nothing to a client without our exact current palette).
+ * Per-pixel work is one load from the cached LUT above (issue #71);
+ * whole-rect palette consistency still holds, now because the LUT is
+ * only ever rebuilt between rects, not because of a per-rect snapshot. */
 static void amirfb_send_shadow_rect_clut(struct conn *c, uint16_t x, uint16_t y,
                                          uint16_t w, uint16_t h)
 {
     uint8_t hdr[RFB_RECT_HEADER_LEN];
-    static uint8_t clut_snapshot[AMIRFB_CLUT_ENTRIES][3];
     static uint8_t batch_buf[AMIRFB_ROW_BATCH_BYTES];
     size_t stride = (size_t)c->width;
     const uint8_t *src = c->fb_base + (size_t)y * stride + (size_t)x;
@@ -537,9 +580,7 @@ static void amirfb_send_shadow_rect_clut(struct conn *c, uint16_t x, uint16_t y,
     if (rows_per_batch < 1)
         rows_per_batch = 1;
 
-    Disable();
-    CopyMem(g_amirfb_clut, clut_snapshot, (ULONG)sizeof(clut_snapshot));
-    Enable();
+    amirfb_refresh_clut_lut(&c->pixfmt);
 
     if (sock_write(c, hdr, rfb_write_rect_header(hdr, x, y, w, h, RFB_ENC_RAW)) < 0)
         return;
@@ -549,16 +590,10 @@ static void amirfb_send_shadow_rect_clut(struct conn *c, uint16_t x, uint16_t y,
         uint16_t i;
         if (n > rows_per_batch)
             n = rows_per_batch;
-        for (i = 0; i < n; i++) {
-            const uint8_t *src_row = src + (size_t)i * stride;
-            uint8_t *out_row = batch_buf + (size_t)i * row_bytes;
-            uint16_t col;
-            for (col = 0; col < w; col++) {
-                uint32_t v = rfb_pixfmt_convert_clut_pixel(src_row[col], clut_snapshot,
-                                                           &c->pixfmt);
-                rfb_pixfmt_pack_pixel(v, &c->pixfmt, out_row + (size_t)col * bytespp);
-            }
-        }
+        for (i = 0; i < n; i++)
+            rfb_pixfmt_convert_clut_row(src + (size_t)i * stride, w, &c->pixfmt,
+                                        g_clut_lut,
+                                        batch_buf + (size_t)i * row_bytes);
         if (sock_write(c, batch_buf, (size_t)n * row_bytes) < 0)
             return;
         src += (size_t)n * stride;

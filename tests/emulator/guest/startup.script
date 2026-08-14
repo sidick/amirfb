@@ -51,6 +51,19 @@ If EXISTS Source:build/out/diag-screens.flag
   Source:build/screens >Source:build/out/screens.txt
 EndIf
 
+; Opt-in generic post-boot hook: the host drops arbitrary AmigaDOS
+; commands into Source:build/out/post-boot.script (directory-backed, so
+; writable host-side between boots) and they run once the desktop has
+; settled -- the general form of the fixed-purpose flag hooks around
+; this one, for live tests that need a one-off guest command without
+; growing a new bespoke flag each time. Delete the file host-side to
+; disarm; keep whatever it runs boot-safe (background/Run anything that
+; blocks), same rule as everything else in this file.
+If EXISTS Source:build/out/post-boot.script
+  Wait 10
+  Execute Source:build/out/post-boot.script
+EndIf
+
 ; Opt-in issue #66 repro: open a 1024x600 AutoScroll virtual desktop on
 ; the 800x600 mode (DisplayID 0x60001102) and hold it, so the host can
 ; reproduce the pointer-past-viewport wedge deterministically -- no

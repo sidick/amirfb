@@ -165,6 +165,56 @@ static void test_clut_convert(void)
     CHECK(rfb_pixfmt_convert_clut_pixel(1, clut, &clut8) == 0u);
 }
 
+/* issue #71: the precomputed CLUT LUT and its hoisted-dispatch row
+ * converter must agree exactly with the per-pixel reference path
+ * (rfb_pixfmt_convert_clut_pixel + rfb_pixfmt_pack_pixel) for every
+ * palette entry and every bpp/endianness combination a client can
+ * negotiate. */
+static void test_clut_lut(void)
+{
+    uint8_t clut[256][3];
+    uint32_t lut[256];
+    uint8_t src[256];
+    /* Reference vs LUT output for a full 256-index row at worst-case
+     * 4 bytes/pixel. */
+    uint8_t want[256 * 4], got[256 * 4];
+    rfb_pixfmt fmts[3];
+    size_t f, i;
+
+    /* A palette exercising all channel values, not just endpoints. */
+    for (i = 0; i < 256; i++) {
+        clut[i][0] = (uint8_t)i;
+        clut[i][1] = (uint8_t)(255 - i);
+        clut[i][2] = (uint8_t)(i ^ 0x5A);
+        src[i] = (uint8_t)i;
+    }
+
+    rfb_pixfmt_a8r8g8b8(&fmts[0]);          /* 32bpp big-endian */
+
+    rfb_pixfmt_a8r8g8b8(&fmts[1]);          /* 32bpp little-endian */
+    fmts[1].big_endian = 0;
+
+    memset(&fmts[2], 0, sizeof(fmts[2]));   /* 16bpp little-endian R5G6B5 */
+    fmts[2].bits_per_pixel = 16;
+    fmts[2].depth = 16;
+    fmts[2].true_colour = 1;
+    fmts[2].red_max = 31; fmts[2].green_max = 63; fmts[2].blue_max = 31;
+    fmts[2].red_shift = 11; fmts[2].green_shift = 5; fmts[2].blue_shift = 0;
+
+    for (f = 0; f < 3; f++) {
+        size_t bytespp = rfb_pixfmt_bytespp(&fmts[f]);
+
+        rfb_pixfmt_build_clut_lut(clut, &fmts[f], lut);
+        for (i = 0; i < 256; i++) {
+            CHECK(lut[i] == rfb_pixfmt_convert_clut_pixel((uint8_t)i, clut, &fmts[f]));
+            rfb_pixfmt_pack_pixel(lut[i], &fmts[f], want + i * bytespp);
+        }
+
+        rfb_pixfmt_convert_clut_row(src, 256, &fmts[f], lut, got);
+        CHECK(memcmp(got, want, 256 * bytespp) == 0);
+    }
+}
+
 static void test_server_init(void)
 {
     rfb_pixfmt pf;
@@ -350,6 +400,7 @@ int main(void)
     test_pixfmt_convert();
     test_pixfmt_convert_cache_across_format_switches();
     test_clut_convert();
+    test_clut_lut();
     test_server_init();
     test_raw_encode();
     test_copyrect_and_update_header();
