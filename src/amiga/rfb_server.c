@@ -235,22 +235,25 @@ static uint32_t g_tile_hashes[AMIRFB_TILE_HASH_MAX_TILES];
 #define AMIRFB_TILE_HASH_INTERVAL_US 500000
 
 /* issue #66: tiles visited per tile_hash_scan_chunk() call in
- * serve_connection's loop -- bounds how much of that 9+-second full-sweep
- * cost (live-measured under Copperline, 800x600, ~19.5ms/tile) any single
- * loop iteration can be blocked for, so the connection stays responsive
- * to client bytes and the dirty signal throughout a sweep instead of
- * stalling for its entire duration. 4 tiles is ~78ms of added latency per
- * iteration at that measured per-tile cost -- comfortably under any
- * reasonable client-side timeout and small next to AMIRFB_TILE_HASH_
- * INTERVAL_US's own 500ms idle-wakeup cadence. A full 800x600 sweep (475
- * tiles) then completes over ~119 chunks -- seconds to tens of seconds
- * depending on how often the loop wakes, same total CPU work as before,
- * just spread out instead of blocking. Not profile-tunable yet (see
+ * serve_connection's loop -- bounds how long any single loop iteration
+ * can be blocked hashing, so the connection stays responsive to client
+ * bytes and the dirty signal throughout a sweep instead of stalling for
+ * its entire duration.
+ *
+ * Raised 4 -> 32 with issue #72's hash rework: the original constant was
+ * sized against byte-at-a-time FNV-1a's live-measured ~19.5ms/tile
+ * (4 tiles ~= 78ms/iteration under Copperline); the reworked hash
+ * (longword rotate-xor, one multiply per row -- see tile_hash.c) cuts
+ * per-tile cost by well over an order of magnitude, so 32 tiles fits
+ * comfortably inside the same per-iteration latency budget while a full
+ * 800x600 sweep (475 tiles) completes in ~15 chunks instead of ~119 --
+ * worst-case detection latency for LockBitMap CPU writes drops from
+ * minute-class to seconds even on a fully idle connection (one chunk per
+ * 500ms idle wakeup). Still not profile-tunable (see
  * TILE_HASH_TILE_SIZE's own note and docs/proposal.md's separate
- * emulated/real-hardware tuning profiles, issue #16); real hardware or a
- * faster JIT would finish a sweep fast enough that this constant barely
- * matters, but a fixed small chunk is safe regardless of host speed. */
-#define AMIRFB_TILE_HASH_CHUNK_TILES 4
+ * emulated/real-hardware tuning profiles, issue #16); a fixed modest
+ * chunk stays safe regardless of host speed. */
+#define AMIRFB_TILE_HASH_CHUNK_TILES 32
 
 static void amirfb_tile_changed(void *ctx, uint16_t x, uint16_t y, uint16_t w, uint16_t h)
 {
@@ -929,7 +932,7 @@ static int amirfb_handle_mode_switch(struct conn *c, rfb_session *sess)
         return 0;
 
     dirty_queue_init(&g_dirty_queue);
-    tile_hash_scan(new_base, (size_t)new_w * new_bpp,
+    tile_hash_scan(new_base, (size_t)new_w * new_bpp, new_bpp,
                    new_w, new_h, g_tile_hashes, NULL, NULL);
     /* issue #66: the periodic chunked scan's cursor indexes the OLD
      * width's tile grid -- stale after a geometry change, so restart it
@@ -1831,7 +1834,8 @@ static int serve_connection(int fd)
         if (c.showing_splash && g_amirfb_board_active) {
             dirty_queue_init(&g_dirty_queue);
             tile_hash_scan(c.fb_base, (size_t)c.width * c.native_bpp,
-                          c.width, c.height, g_tile_hashes, NULL, NULL);
+                          c.native_bpp, c.width, c.height, g_tile_hashes,
+                          NULL, NULL);
             c.tile_scan_cursor = 0;  /* issue #66: baseline just got fully re-primed */
             amirfb_send_full_frame(&c);   /* board_active -> real content, clears flag */
         }
@@ -1892,7 +1896,7 @@ static int serve_connection(int fd)
          * before this line ever executes, so it can never be newer than
          * what has actually been announced. */
         tile_hash_scan_chunk(c.fb_base, (size_t)c.width * c.native_bpp,
-                             c.width, c.height, g_tile_hashes,
+                             c.native_bpp, c.width, c.height, g_tile_hashes,
                              &c.tile_scan_cursor, AMIRFB_TILE_HASH_CHUNK_TILES,
                              amirfb_tile_changed, NULL);
 

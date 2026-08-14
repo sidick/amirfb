@@ -41,34 +41,44 @@ uint16_t tile_hash_tiles_down(uint16_t height);
 typedef void (*tile_hash_changed_fn)(void *ctx, uint16_t x, uint16_t y,
                                      uint16_t w, uint16_t h);
 
-/* Scans a 2-bytes/pixel (native big-endian R5G6B5) framebuffer tile by
- * tile, comparing each tile's hash against the caller-owned `hashes`
- * array (tiles_across*tiles_down entries) and updating it in place. For
- * each tile whose hash differs from what was stored, calls on_changed()
- * with that tile's exact rect (clamped at the right/bottom edges when
- * width/height aren't exact multiples of the tile size) and counts it.
+/* Scans a framebuffer tile by tile, comparing each tile's hash against
+ * the caller-owned `hashes` array (tiles_across*tiles_down entries) and
+ * updating it in place. For each tile whose hash differs from what was
+ * stored, calls on_changed() with that tile's exact rect (clamped at the
+ * right/bottom edges when width/height aren't exact multiples of the
+ * tile size) and counts it.
+ *
+ * `bytespp` is the framebuffer's bytes per pixel (1 = CLUT, 2 = R5G6B5);
+ * width/height and the on_changed() rects stay in PIXELS -- bytespp only
+ * scales the byte offsets the hash reads. (Before issue #72 this was a
+ * hardcoded *2, which read the wrong byte ranges on CLUT screens: tile
+ * x-offsets doubled past their real position, so a change in the right
+ * half of an 8-bit screen hashed into the wrong tile -- or past the
+ * row -- and its dirty rect pointed at the wrong place.)
  *
  * Pass on_changed == NULL to silently (re-)establish a baseline --
  * hashes[] still gets updated and the changed-tile count still gets
  * returned, just without invoking the callback. Needed once before the
  * first real scan, since a freshly zeroed hashes[] array almost never
- * matches a real framebuffer's tile hashes (the hash of an all-zero tile
- * is not 0 -- FNV-1a's multiplicative step still perturbs the running
- * hash even for zero-valued input bytes), which would otherwise make the
- * very first scan report every tile as "changed" the moment it runs.
+ * matches a real framebuffer's tile hashes (the hash seed plus its
+ * per-row mixing multiply keep an all-zero tile's hash nonzero), which
+ * would otherwise make the very first scan report every tile as
+ * "changed" the moment it runs.
  *
- * Never blocks on I/O and never allocates, but is NOT cheap: live-measured
- * under Copperline (issue #66), a full 800x600 pass (475 tiles) took 9.26
- * real seconds -- CPU-bound work over every pixel, not a quick scan. Calling
- * this synchronously from a connection's request-handling loop stalls that
- * connection (and, since this server only ever handles one client at a
- * time, the listening socket too) for the full duration. Prefer
+ * Never blocks on I/O and never allocates, and since issue #72 the hash
+ * is longword-at-a-time rotate-xor with one mixing multiply per row --
+ * roughly an order of magnitude-plus cheaper than the original
+ * byte-at-a-time FNV-1a (whose per-byte 32-bit multiply was ~19.5ms per
+ * tile / 9.26s per full 800x600 sweep, live-measured under Copperline,
+ * issue #66). A full sweep over every pixel still isn't free: prefer
  * tile_hash_scan_chunk() below for anything that runs repeatedly or on a
  * connection's hot path; reserve this full-sweep form for rare, already-
- * disruptive one-off events (e.g. a mode switch, which resends a full frame
- * anyway) where a single synchronous pass is acceptable. Returns the number
- * of tiles whose hash actually differed from the previous pass. */
-size_t tile_hash_scan(const uint8_t *fb, size_t stride, uint16_t width, uint16_t height,
+ * disruptive one-off events (e.g. a mode switch, which resends a full
+ * frame anyway) where a single synchronous pass is acceptable. Returns
+ * the number of tiles whose hash actually differed from the previous
+ * pass. */
+size_t tile_hash_scan(const uint8_t *fb, size_t stride, uint8_t bytespp,
+                      uint16_t width, uint16_t height,
                       uint32_t *hashes, tile_hash_changed_fn on_changed, void *ctx);
 
 /* Resumable/bounded variant of tile_hash_scan(): visits at most max_tiles
@@ -91,7 +101,8 @@ size_t tile_hash_scan(const uint8_t *fb, size_t stride, uint16_t width, uint16_t
  * on_changed == NULL, clamped edge tiles, hashes[] updated in place); a
  * width/height of 0 (nothing to scan) leaves *cursor untouched and returns
  * 0. Returns the number of tiles visited THIS call whose hash differed. */
-size_t tile_hash_scan_chunk(const uint8_t *fb, size_t stride, uint16_t width, uint16_t height,
+size_t tile_hash_scan_chunk(const uint8_t *fb, size_t stride, uint8_t bytespp,
+                            uint16_t width, uint16_t height,
                             uint32_t *hashes, size_t *cursor, size_t max_tiles,
                             tile_hash_changed_fn on_changed, void *ctx);
 

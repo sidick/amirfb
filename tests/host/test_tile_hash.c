@@ -73,11 +73,11 @@ static void test_prime_then_no_change(void)
         fb[i] = (uint8_t)(i * 7 + 3);
     memset(hashes, 0, sizeof(hashes));
 
-    n = tile_hash_scan(fb, FB_STRIDE, FB_W, FB_H, hashes, NULL, NULL);
+    n = tile_hash_scan(fb, FB_STRIDE, 2, FB_W, FB_H, hashes, NULL, NULL);
     CHECK(n == 4); /* priming pass: every tile differs from the zeroed baseline */
 
     /* Re-scanning the same, unchanged buffer: nothing differs now. */
-    n = tile_hash_scan(fb, FB_STRIDE, FB_W, FB_H, hashes, NULL, NULL);
+    n = tile_hash_scan(fb, FB_STRIDE, 2, FB_W, FB_H, hashes, NULL, NULL);
     CHECK(n == 0);
 }
 
@@ -90,21 +90,21 @@ static void test_single_tile_change_detected(void)
 
     memset(fb, 0x42, sizeof(fb));
     memset(hashes, 0, sizeof(hashes));
-    tile_hash_scan(fb, FB_STRIDE, FB_W, FB_H, hashes, NULL, NULL); /* prime */
+    tile_hash_scan(fb, FB_STRIDE, 2, FB_W, FB_H, hashes, NULL, NULL); /* prime */
 
     /* Modify one pixel inside tile (1,0) -- the top-right 32x32 quadrant
      * of a 64x64/2x2-tile framebuffer (x in [32,64), y in [0,32)). */
     set_pixel(fb, 40, 10, 0xBEEF);
 
     memset(&cap, 0, sizeof(cap));
-    n = tile_hash_scan(fb, FB_STRIDE, FB_W, FB_H, hashes, capture_changed, &cap);
+    n = tile_hash_scan(fb, FB_STRIDE, 2, FB_W, FB_H, hashes, capture_changed, &cap);
     CHECK(n == 1);
     CHECK(cap.count == 1);
     CHECK(cap.x[0] == 32 && cap.y[0] == 0);
     CHECK(cap.w[0] == 32 && cap.h[0] == 32);
 
     /* Scanning again with nothing further changed: quiet. */
-    n = tile_hash_scan(fb, FB_STRIDE, FB_W, FB_H, hashes, NULL, NULL);
+    n = tile_hash_scan(fb, FB_STRIDE, 2, FB_W, FB_H, hashes, NULL, NULL);
     CHECK(n == 0);
 }
 
@@ -118,13 +118,13 @@ static void test_two_tiles_change_both_reported(void)
 
     memset(fb, 0x11, sizeof(fb));
     memset(hashes, 0, sizeof(hashes));
-    tile_hash_scan(fb, FB_STRIDE, FB_W, FB_H, hashes, NULL, NULL);
+    tile_hash_scan(fb, FB_STRIDE, 2, FB_W, FB_H, hashes, NULL, NULL);
 
     set_pixel(fb, 0, 0, 0x1234);    /* tile (0,0) */
     set_pixel(fb, 50, 50, 0x5678);  /* tile (1,1): x,y in [32,64) */
 
     memset(&cap, 0, sizeof(cap));
-    n = tile_hash_scan(fb, FB_STRIDE, FB_W, FB_H, hashes, capture_changed, &cap);
+    n = tile_hash_scan(fb, FB_STRIDE, 2, FB_W, FB_H, hashes, capture_changed, &cap);
     CHECK(n == 2);
     CHECK(cap.count == 2);
     {
@@ -152,7 +152,7 @@ static void test_partial_edge_tile_clamping(void)
 
     memset(fb, 0x77, sizeof(fb));
     memset(hashes, 0, sizeof(hashes));
-    n = tile_hash_scan(fb, EFB_STRIDE, EFB_W, EFB_H, hashes, NULL, NULL);
+    n = tile_hash_scan(fb, EFB_STRIDE, 2, EFB_W, EFB_H, hashes, NULL, NULL);
     CHECK(n == 4); /* priming: 2x2 tiles regardless of the partial edges */
 
     /* Modify a pixel in the bottom-right (partial, 8x8) tile: x=35,y=35
@@ -163,7 +163,7 @@ static void test_partial_edge_tile_clamping(void)
     }
 
     memset(&cap, 0, sizeof(cap));
-    n = tile_hash_scan(fb, EFB_STRIDE, EFB_W, EFB_H, hashes, capture_changed, &cap);
+    n = tile_hash_scan(fb, EFB_STRIDE, 2, EFB_W, EFB_H, hashes, capture_changed, &cap);
     CHECK(n == 1);
     CHECK(cap.count == 1);
     CHECK(cap.x[0] == 32 && cap.y[0] == 32);
@@ -186,7 +186,7 @@ static void test_chunk_covers_all_tiles_then_wraps(void)
 
     /* 4 tiles total; one chunk call per tile. */
     for (i = 0; i < 4; i++)
-        total_changed += tile_hash_scan_chunk(fb, FB_STRIDE, FB_W, FB_H,
+        total_changed += tile_hash_scan_chunk(fb, FB_STRIDE, 2, FB_W, FB_H,
                                               hashes, &cursor, 1, NULL, NULL);
     CHECK(total_changed == 4); /* priming: every tile differs from zeroed baseline */
     CHECK(cursor == 0);        /* wrapped back after the 4th tile */
@@ -194,7 +194,7 @@ static void test_chunk_covers_all_tiles_then_wraps(void)
     /* A full second sweep over the now-primed hashes finds nothing new. */
     total_changed = 0;
     for (i = 0; i < 4; i++)
-        total_changed += tile_hash_scan_chunk(fb, FB_STRIDE, FB_W, FB_H,
+        total_changed += tile_hash_scan_chunk(fb, FB_STRIDE, 2, FB_W, FB_H,
                                               hashes, &cursor, 1, NULL, NULL);
     CHECK(total_changed == 0);
     CHECK(cursor == 0);
@@ -216,8 +216,8 @@ static void test_large_chunk_equals_full_scan(void)
     memset(hashes_full, 0, sizeof(hashes_full));
     memset(hashes_chunked, 0, sizeof(hashes_chunked));
 
-    n_full = tile_hash_scan(fb, FB_STRIDE, FB_W, FB_H, hashes_full, NULL, NULL);
-    n_chunked = tile_hash_scan_chunk(fb, FB_STRIDE, FB_W, FB_H, hashes_chunked,
+    n_full = tile_hash_scan(fb, FB_STRIDE, 2, FB_W, FB_H, hashes_full, NULL, NULL);
+    n_chunked = tile_hash_scan_chunk(fb, FB_STRIDE, 2, FB_W, FB_H, hashes_chunked,
                                      &cursor, 4, NULL, NULL);
     CHECK(n_full == n_chunked);
     CHECK(memcmp(hashes_full, hashes_chunked, sizeof(hashes_full)) == 0);
@@ -235,7 +235,7 @@ static void test_chunk_larger_than_remaining_tiles(void)
     memset(fb, 0x99, sizeof(fb));
     memset(hashes, 0, sizeof(hashes));
 
-    n = tile_hash_scan_chunk(fb, FB_STRIDE, FB_W, FB_H, hashes, &cursor, 100, NULL, NULL);
+    n = tile_hash_scan_chunk(fb, FB_STRIDE, 2, FB_W, FB_H, hashes, &cursor, 100, NULL, NULL);
     CHECK(n == 4);
     CHECK(cursor == 0);
 }
@@ -246,9 +246,70 @@ static void test_chunk_zero_geometry_is_noop(void)
 {
     uint32_t hashes[1];
     size_t cursor = 7;
-    size_t n = tile_hash_scan_chunk(NULL, 0, 0, 0, hashes, &cursor, 10, NULL, NULL);
+    size_t n = tile_hash_scan_chunk(NULL, 0, 2, 0, 0, hashes, &cursor, 10, NULL, NULL);
     CHECK(n == 0);
     CHECK(cursor == 7);
+}
+
+/* issue #72: 1-byte/pixel CLUT framebuffer -- a change in the RIGHT half
+ * of the screen must be attributed to its own tile. The pre-#72 code
+ * hardcoded 2-bytes/pixel offsets (x*2), so on a CLUT screen a tile's
+ * hash actually read the bytes at double its real x position: tile (1,y)
+ * of a 64px-wide 8-bit screen hashed bytes [64,128) of each row -- past
+ * the 64-byte row, i.e. the NEXT row's left half -- and a change at
+ * x in [32,64) was reported on the wrong tile (or not at all). */
+static void test_clut_bytespp_right_half_change(void)
+{
+    uint8_t fb[FB_H * FB_W];   /* 1 byte/pixel: stride == width */
+    uint32_t hashes[4];
+    struct capture cap;
+    size_t n;
+
+    memset(fb, 0x33, sizeof(fb));
+    memset(hashes, 0, sizeof(hashes));
+    tile_hash_scan(fb, FB_W, 1, FB_W, FB_H, hashes, NULL, NULL); /* prime */
+
+    /* One pen index changed in tile (1,0): x=40,y=10. */
+    fb[(size_t)10 * FB_W + 40] ^= 0xFF;
+
+    memset(&cap, 0, sizeof(cap));
+    n = tile_hash_scan(fb, FB_W, 1, FB_W, FB_H, hashes, capture_changed, &cap);
+    CHECK(n == 1);
+    CHECK(cap.count == 1);
+    CHECK(cap.x[0] == 32 && cap.y[0] == 0);
+    CHECK(cap.w[0] == 32 && cap.h[0] == 32);
+}
+
+/* issue #72: geometry that defeats the longword fast path -- a 39px-wide
+ * 1-byte/pixel framebuffer has odd row starts and a 7-byte-wide edge
+ * tile, forcing the per-row alignment check and byte tail loop through
+ * every combination. Detection must be exactly as precise as the aligned
+ * path's. */
+static void test_unaligned_and_tail_bytes(void)
+{
+    enum { UW = 39, UH = 40 };
+    uint8_t fb[UH * UW];
+    uint32_t hashes[4]; /* 2x2 tiles: 32+7 wide, 32+8 tall */
+    struct capture cap;
+    size_t n;
+
+    memset(fb, 0x5C, sizeof(fb));
+    memset(hashes, 0, sizeof(hashes));
+    n = tile_hash_scan(fb, UW, 1, UW, UH, hashes, NULL, NULL);
+    CHECK(n == 4);
+
+    /* Change the very last pixel: tile (1,1), clamped rect (32,32,7,8). */
+    fb[(size_t)(UH - 1) * UW + (UW - 1)] ^= 0x01;
+
+    memset(&cap, 0, sizeof(cap));
+    n = tile_hash_scan(fb, UW, 1, UW, UH, hashes, capture_changed, &cap);
+    CHECK(n == 1);
+    CHECK(cap.count == 1);
+    CHECK(cap.x[0] == 32 && cap.y[0] == 32);
+    CHECK(cap.w[0] == 7 && cap.h[0] == 8);
+
+    n = tile_hash_scan(fb, UW, 1, UW, UH, hashes, NULL, NULL);
+    CHECK(n == 0);
 }
 
 int main(void)
@@ -262,6 +323,8 @@ int main(void)
     test_large_chunk_equals_full_scan();
     test_chunk_larger_than_remaining_tiles();
     test_chunk_zero_geometry_is_noop();
+    test_clut_bytespp_right_half_change();
+    test_unaligned_and_tail_bytes();
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

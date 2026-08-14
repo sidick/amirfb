@@ -1,10 +1,17 @@
 #include "tile_hash.h"
 
-/* FNV-1a, 32-bit: simple, fast, and adequate for change-detection (not a
- * security context -- collisions just cost a missed-then-caught-next-pass
- * update in the astronomically unlikely case, never data corruption). */
-#define FNV_OFFSET_BASIS 2166136261u
-#define FNV_PRIME        16777619u
+/* Hash constants kept from the original FNV-1a implementation (the seed
+ * so an all-zero tile still hashes nonzero against a zeroed baseline --
+ * see the header's priming note -- and the prime for the per-ROW mixing
+ * multiply below). The per-BYTE multiply that made FNV-1a proper is gone
+ * (issue #72): on a 68030 `mulu.l` is ~44 cycles, and one per byte made
+ * this loop -- the driver's permanent background load -- cost 50+
+ * cycles/byte (live-measured under Copperline at ~19.5ms per 32x32x2
+ * tile, seconds per full sweep). Change detection doesn't need FNV's
+ * avalanche quality; it needs "any byte changed => hash almost certainly
+ * changed", cheap. */
+#define TILE_HASH_SEED  2166136261u
+#define TILE_HASH_PRIME 16777619u
 
 uint16_t tile_hash_tiles_across(uint16_t width)
 {
@@ -16,23 +23,48 @@ uint16_t tile_hash_tiles_down(uint16_t height)
     return (uint16_t)((height + TILE_HASH_TILE_SIZE - 1) / TILE_HASH_TILE_SIZE);
 }
 
-/* 2 bytes/pixel native format; hashed row by row since a tile's rows
- * aren't contiguous in memory whenever stride exceeds the tile's own row
- * width (i.e. whenever the tile isn't the full screen width). */
+/* Rotate-xor over longwords within each row, one mixing multiply per row
+ * (issue #72): ~4 bytes per cheap shift/or/xor step instead of one
+ * multiply per byte. The per-row multiply is what provides cross-row
+ * mixing -- without it, two identical-delta changes 32 longwords apart
+ * would cancel in the plain rotate-xor (rotate-by-5 has period 32);
+ * with it, every row's contribution is scrambled before the next row
+ * folds in, closing that window for a total of tile-height multiplies
+ * per tile (32) instead of tile-bytes (2048).
+ *
+ * The longword fast path engages per row when the row happens to start
+ * 4-byte aligned -- true for every shipped mode (arena base is
+ * AllocMem-aligned, all strides and tile byte-offsets are multiples of
+ * 4), checked per row rather than assumed so arbitrary host-test
+ * geometries and any future odd stride stay correct via the byte tail
+ * loop, just slower. Reading framebuffer bytes through uint32_t* is
+ * fine here: this is our own memory buffer, not wire-format data (the
+ * "never cast structs onto buffers" style rule is about wire parsing --
+ * endianness never matters for a hash that only ever compares against
+ * itself on the same machine). */
 static uint32_t hash_tile(const uint8_t *fb, size_t stride,
-                         uint16_t x, uint16_t y, uint16_t w, uint16_t h)
+                          size_t x_bytes, uint16_t y, size_t row_bytes,
+                          uint16_t h)
 {
-    uint32_t hval = FNV_OFFSET_BASIS;
-    const uint8_t *row = fb + (size_t)y * stride + (size_t)x * 2;
-    size_t row_bytes = (size_t)w * 2;
+    uint32_t hval = TILE_HASH_SEED;
+    const uint8_t *row = fb + (size_t)y * stride + x_bytes;
     uint16_t r;
 
     for (r = 0; r < h; r++) {
-        size_t i;
-        for (i = 0; i < row_bytes; i++) {
-            hval ^= row[i];
-            hval *= FNV_PRIME;
+        const uint8_t *p = row;
+        size_t n = row_bytes;
+
+        if (((uintptr_t)p & 3u) == 0) {
+            const uint32_t *p32 = (const uint32_t *)(const void *)p;
+            for (; n >= 4; n -= 4) {
+                hval = ((hval << 5) | (hval >> 27)) ^ *p32++;
+            }
+            p = (const uint8_t *)p32;
         }
+        for (; n > 0; n--)
+            hval = ((hval << 5) | (hval >> 27)) ^ *p++;
+
+        hval *= TILE_HASH_PRIME;
         row += stride;
     }
     return hval;
@@ -43,6 +75,7 @@ static uint32_t hash_tile(const uint8_t *fb, size_t stride,
  * full-sweep and chunked entry points below so the two can never drift
  * out of sync on edge-clamping or hash-comparison logic. */
 static int hash_and_check_one_tile(const uint8_t *fb, size_t stride,
+                                   uint8_t bytespp,
                                    uint16_t width, uint16_t height,
                                    uint16_t tiles_x, size_t idx,
                                    uint32_t *hashes,
@@ -61,7 +94,8 @@ static int hash_and_check_one_tile(const uint8_t *fb, size_t stride,
     if ((uint32_t)x + w > width)
         w = (uint16_t)(width - x);
 
-    newhash = hash_tile(fb, stride, x, y, w, h);
+    newhash = hash_tile(fb, stride, (size_t)x * bytespp, y,
+                        (size_t)w * bytespp, h);
     if (newhash == hashes[idx])
         return 0;
     hashes[idx] = newhash;
@@ -70,7 +104,8 @@ static int hash_and_check_one_tile(const uint8_t *fb, size_t stride,
     return 1;
 }
 
-size_t tile_hash_scan_chunk(const uint8_t *fb, size_t stride, uint16_t width, uint16_t height,
+size_t tile_hash_scan_chunk(const uint8_t *fb, size_t stride, uint8_t bytespp,
+                            uint16_t width, uint16_t height,
                             uint32_t *hashes, size_t *cursor, size_t max_tiles,
                             tile_hash_changed_fn on_changed, void *ctx)
 {
@@ -86,7 +121,8 @@ size_t tile_hash_scan_chunk(const uint8_t *fb, size_t stride, uint16_t width, ui
         *cursor = 0;
 
     for (visited = 0; visited < max_tiles && visited < total; visited++) {
-        changed += (size_t)hash_and_check_one_tile(fb, stride, width, height,
+        changed += (size_t)hash_and_check_one_tile(fb, stride, bytespp,
+                                                    width, height,
                                                     tiles_x, *cursor, hashes,
                                                     on_changed, ctx);
         *cursor += 1;
@@ -96,12 +132,13 @@ size_t tile_hash_scan_chunk(const uint8_t *fb, size_t stride, uint16_t width, ui
     return changed;
 }
 
-size_t tile_hash_scan(const uint8_t *fb, size_t stride, uint16_t width, uint16_t height,
+size_t tile_hash_scan(const uint8_t *fb, size_t stride, uint8_t bytespp,
+                      uint16_t width, uint16_t height,
                       uint32_t *hashes, tile_hash_changed_fn on_changed, void *ctx)
 {
     size_t cursor = 0;
     size_t total = (size_t)tile_hash_tiles_across(width) * tile_hash_tiles_down(height);
 
-    return tile_hash_scan_chunk(fb, stride, width, height, hashes, &cursor, total,
-                                on_changed, ctx);
+    return tile_hash_scan_chunk(fb, stride, bytespp, width, height, hashes,
+                                &cursor, total, on_changed, ctx);
 }
