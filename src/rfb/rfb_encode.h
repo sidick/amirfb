@@ -105,9 +105,12 @@ size_t rfb_encode_cursor(uint8_t *out, uint16_t hotspot_x, uint16_t hotspot_y,
  *
  * Background is the tile's top-left pixel (O(1)), not a computed
  * statistical mode -- correctness never depends on optimal background
- * choice, and each tile does at most two O(tile_w*tile_h) passes (never
- * the O(n^2) an actual mode computation would cost), keeping this cheap
- * enough for real 68030-class hardware (this issue's own stated
+ * choice, and each tile does at most three O(tile_w*tile_h) passes
+ * (snapshot, classification -- which exits early the moment a third
+ * colour settles it -- and the run-emit pass, whose count byte is
+ * backpatched rather than paying a fourth counting pass; issue #74),
+ * never the O(n^2) an actual mode computation would cost, keeping this
+ * cheap enough for real 68030-class hardware (this issue's own stated
  * concern: measure cost, fall back to Raw+RRE+CopyRect if too heavy).
  *
  * Per-tile worst case is the >2-colour/255-runs path:

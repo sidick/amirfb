@@ -119,49 +119,25 @@ size_t rfb_encode_cursor(uint8_t *out, uint16_t hotspot_x, uint16_t hotspot_y,
 #define RFB_HEXTILE_ANY_SUBRECTS      0x08
 #define RFB_HEXTILE_SUBRECTS_COLOURED 0x10
 
-/* Counts the same-colour horizontal runs a non-background tile needs --
- * a plain pass, no allocation -- so the caller can write the wire
- * format's num-subrects byte before hex_emit_runs produces the actual
- * subrects (the count must precede them, hence the separate pass).
+/* Emits one subrect per same-colour horizontal run, counting them into
+ * *run_count as it goes (issue #74: the wire format's num-subrects byte
+ * precedes the subrects, but its POSITION is known before they're
+ * emitted, so the caller backpatches it afterwards instead of paying a
+ * whole separate counting pass over the tile -- and since the count now
+ * derives from the very same loop that emitted the runs, count/emitted
+ * agreement is structural, not a two-pass invariant to maintain).
+ * `coloured` selects whether each subrect carries its own packed colour
+ * (SubrectsColoured) or just position/size (the single-foreground case).
  * Operates on `snap`, a frozen per-tile pixel snapshot (see
  * hex_encode_tile), not the live framebuffer -- see that function's
  * comment for why. `snap` is indexed row-major at exactly `tw` pixels
  * per row (the tile's own width, not the framebuffer's stride). */
-static size_t hex_count_runs(const uint16_t *snap, uint16_t tw, uint16_t th,
-                             uint16_t bg)
-{
-    size_t count = 0;
-    uint16_t row;
-
-    for (row = 0; row < th; row++) {
-        const uint16_t *snap_row = snap + (size_t)row * tw;
-        uint16_t col = 0;
-        while (col < tw) {
-            uint16_t px = snap_row[col];
-            uint16_t run_colour;
-
-            if (px == bg) {
-                col++;
-                continue;
-            }
-            run_colour = px;
-            count++;
-            col++;
-            while (col < tw && snap_row[col] == run_colour)
-                col++;
-        }
-    }
-    return count;
-}
-
-/* Emits one subrect per same-colour horizontal run. `coloured` selects
- * whether each subrect carries its own packed colour (SubrectsColoured)
- * or just position/size (the single-foreground case). Operates on the
- * same frozen snapshot as hex_count_runs -- see hex_encode_tile. */
 static size_t hex_emit_runs(uint8_t *out, const uint16_t *snap, uint16_t tw, uint16_t th,
-                            uint16_t bg, int coloured, const rfb_pixfmt *dst)
+                            uint16_t bg, int coloured, const rfb_pixfmt *dst,
+                            size_t *run_count)
 {
     size_t n = 0;
+    size_t count = 0;
     size_t bytespp = rfb_pixfmt_bytespp(dst);
     uint16_t row;
 
@@ -189,8 +165,10 @@ static size_t hex_emit_runs(uint8_t *out, const uint16_t *snap, uint16_t tw, uin
             }
             out[n++] = (uint8_t)((run_start << 4) | row);
             out[n++] = (uint8_t)((run_len - 1) << 4);
+            count++;
         }
     }
+    *run_count = count;
     return n;
 }
 
@@ -199,41 +177,35 @@ static size_t hex_emit_runs(uint8_t *out, const uint16_t *snap, uint16_t tw, uin
  * decision and the CPU-cost reasoning behind it.
  *
  * Snapshots the tile's pixels into `snapshot` FIRST, in one single pass
- * over the live framebuffer, and every later pass (classification,
- * hex_count_runs, hex_emit_runs) reads only from that frozen copy --
- * found live (2026-07-27, issue #28, independent review): this used to
- * read straight from the live framebuffer in four SEPARATE passes (this
- * function's own classification loop, then hex_count_runs, then
- * hex_emit_runs), and the framebuffer is exactly what other tasks are
+ * over the live framebuffer, and every later pass reads only from that
+ * frozen copy -- found live (2026-07-27, issue #28, independent review):
+ * this used to read straight from the live framebuffer in four SEPARATE
+ * passes, and the framebuffer is exactly what other tasks are
  * concurrently rendering into with no lock, by design (see CLAUDE.md's
  * architecture notes) -- guaranteed to happen during any heavy repaint,
- * which includes the Workbench redraw storm around a mode switch. If a
- * pixel changed between the count pass and the emit pass, the declared
- * subrect-count byte disagreed with the subrects actually emitted --
- * a real client parses the resulting trailing/missing bytes as garbage
- * subrects or the next message's header, which is indistinguishable from
- * a genuine protocol violation because it IS one. Confirmed live as both
- * TigerVNC's "HEXTILE_DECODE: Hextile out of bounds" (garbage nibbles
- * violating the intra-tile x+w<=16 check) and "unknown message type N"
- * for an essentially arbitrary N (the desync crossing a message
- * boundary). Worse: if the top-left pixel itself changed after being
- * read as `bg`, every one of the 256 pixels could read as non-
- * background against the now-stale `bg`, so `run_count` could reach 256
- * -- and `(uint8_t)run_count` truncates 256 to 0, declaring "no
- * subrects" while still emitting ~256 runs' worth of bytes.
+ * which includes the Workbench redraw storm around a mode switch. A
+ * pixel changing between passes made the declared subrect-count byte
+ * disagree with the subrects actually emitted -- a real protocol
+ * violation, confirmed live as both TigerVNC's "HEXTILE_DECODE: Hextile
+ * out of bounds" and "unknown message type N"; and `bg` itself going
+ * stale could push the run count to 256, which `(uint8_t)` truncates to
+ * a declared 0 while still emitting ~256 runs' worth of bytes.
  *
- * Snapshotting removes the possibility entirely: every pass below sees
- * the exact same 512-byte-or-smaller (16x16x2) frozen view, so the
- * run-count-can-never-exceed-255 invariant (the tile's own top-left
- * pixel is always counted as background, by definition -- it's where
- * `bg` was read from, so at most 255 of the remaining pixels can differ
- * from it) holds again, and the declared count always matches what's
- * emitted. Content can still tear relative to the moment the caller
- * decided this tile needed re-sending at all (comparing against a
- * slightly-stale tile-hash baseline) -- that's a already-accepted,
- * self-healing staleness (the next scan catches up), not a protocol
- * violation, and is a completely different thing from the byte-level
- * inconsistency this fixes. */
+ * issue #74 later removed the separate counting pass entirely (the
+ * num-subrects byte is backpatched from the emit loop's own count, so
+ * count/emitted agreement is now single-pass-structural, not an
+ * invariant spanning two passes) -- but the snapshot is still
+ * load-bearing, for the passes that remain: `bg` and the
+ * solid/two-colour classification below must describe the exact pixels
+ * hex_emit_runs later walks, or the subenc byte lies about the body
+ * (e.g. a tile classified two-colour emitting a third colour's runs
+ * uncoloured), and the 255-run ceiling (the tile's own top-left pixel
+ * is always background by definition -- it's where `bg` was read from,
+ * so at most 255 of the remaining pixels can differ) only holds while
+ * `bg` and the emitted pixels come from the same frozen view. Content
+ * can still tear relative to the moment the caller decided this tile
+ * needed re-sending at all -- that's an already-accepted, self-healing
+ * staleness (the next scan catches up), not a protocol violation. */
 static size_t hex_encode_tile(uint8_t *out, const uint8_t *fb, size_t stride,
                               uint16_t tx, uint16_t ty, uint16_t tw, uint16_t th,
                               const rfb_pixfmt *dst)
@@ -266,10 +238,16 @@ static size_t hex_encode_tile(uint8_t *out, const uint8_t *fb, size_t stride,
                 second = px;
                 have_second = 1;
             } else if (px != second) {
+                /* issue #74: a third colour settles the classification
+                 * completely (not solid, not two-colour) -- nothing the
+                 * remaining pixels could say changes the subenc choice,
+                 * so stop scanning them. */
                 two_colour = 0;
+                goto classified;
             }
         }
     }
+classified:
 
     if (solid) {
         out[n++] = RFB_HEXTILE_BACKGROUND_SPEC;
@@ -278,10 +256,10 @@ static size_t hex_encode_tile(uint8_t *out, const uint8_t *fb, size_t stride,
         return n;
     }
 
-    run_count = hex_count_runs(snapshot, tw, th, bg);
-
     {
         uint8_t subenc = RFB_HEXTILE_BACKGROUND_SPEC | RFB_HEXTILE_ANY_SUBRECTS;
+        size_t count_pos;
+
         if (two_colour)
             subenc |= RFB_HEXTILE_FOREGROUND_SPEC;
         else
@@ -294,8 +272,13 @@ static size_t hex_encode_tile(uint8_t *out, const uint8_t *fb, size_t stride,
             rfb_pixfmt_pack_pixel(rfb_pixfmt_convert_pixel(second, dst), dst, out + n);
             n += bytespp;
         }
-        out[n++] = (uint8_t)run_count;
-        n += hex_emit_runs(out + n, snapshot, tw, th, bg, !two_colour, dst);
+        /* num-subrects: position known now, value known only after the
+         * emit pass -- backpatched below (issue #74, replacing the old
+         * separate hex_count_runs pass over the whole tile). */
+        count_pos = n++;
+        n += hex_emit_runs(out + n, snapshot, tw, th, bg, !two_colour, dst,
+                           &run_count);
+        out[count_pos] = (uint8_t)run_count;
     }
     return n;
 }

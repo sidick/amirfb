@@ -293,6 +293,41 @@ static void test_worst_case_tile_size(void)
     check_roundtrip(fb, 16, 16, "worst-case-255-runs");
 }
 
+/* issue #74: the num-subrects byte is backpatched after the emit pass
+ * (the old separate counting pass is gone). test_worst_case_tile_size
+ * above already pins its position+value for the SubrectsColoured shape;
+ * this pins the two-colour (ForegroundSpecified) shape, where the count
+ * byte sits one pixel-field later (after bg AND fg) -- a backpatch
+ * offset bug specific to that layout would slip past the other test. */
+static void test_two_colour_count_byte_position(void)
+{
+    uint8_t fb[16 * 16 * 2];
+    rfb_pixfmt native;
+    uint8_t out[RFB_RECT_HEADER_LEN + 1 + 2 + 2 + 1 + 128 * 2];
+    uint16_t x, y;
+    size_t n;
+
+    /* bg at even columns, fg at odd: 8 single-pixel fg runs per row,
+     * 16 rows -- exactly 128 runs of the one foreground colour. */
+    for (y = 0; y < 16; y++)
+        for (x = 0; x < 16; x++)
+            set_px(fb, 32, x, y, (x & 1) ? (uint16_t)0xF800 : (uint16_t)0x001F);
+
+    rfb_pixfmt_r5g6b5(&native);
+    n = rfb_encode_hextile(out, fb, 32, 0, 0, 16, 16, &native);
+
+    {
+        uint8_t subenc = out[RFB_RECT_HEADER_LEN];
+        CHECK(subenc & HEX_FOREGROUND_SPEC);
+        CHECK(!(subenc & HEX_SUBRECTS_COLOURED));
+        /* subenc(1) + bg(2) + fg(2), THEN the count byte. */
+        CHECK(out[RFB_RECT_HEADER_LEN + 1 + 2 + 2] == 128);
+    }
+    CHECK(n == RFB_RECT_HEADER_LEN + 1 + 2 + 2 + 1 + 128 * 2);
+
+    check_roundtrip(fb, 16, 16, "two-colour-128-runs");
+}
+
 static void test_edge_clamping(void)
 {
     /* 20x20: tiles are 16x16, 4x16, 16x4, 4x4 -- exercises every
@@ -361,6 +396,7 @@ int main(void)
     test_two_colour_subencoding();
     test_multi_colour_subencoding();
     test_worst_case_tile_size();
+    test_two_colour_count_byte_position();
     test_edge_clamping();
     test_full_screen_mixed();
     test_pixfmt_conversion();

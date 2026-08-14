@@ -13,7 +13,11 @@ CFLAGS  ?= -std=c99 -O2 -Wall -Wextra
 # 68020 is the P96 floor. Never add -malign-int: the BoardInfo ABI
 # requires default 2-byte m68k struct alignment.
 M68K_CC     ?= m68k-amigaos-gcc
-M68K_CFLAGS ?= -std=c99 -O2 -Wall -mcpu=68020 -noixemul -Iinclude/p96sdk -Isrc/rfb -I$(BUILD)
+# -DRFB_NATIVE_BIG_ENDIAN (issue #74): m68k is natively big-endian, so
+# the rfb_put/get wire helpers collapse to direct loads/stores there --
+# see rfb_types.h. Host builds stay byte-wise so `make test` validates
+# the portable arithmetic.
+M68K_CFLAGS ?= -std=c99 -O2 -Wall -mcpu=68020 -noixemul -DRFB_NATIVE_BIG_ENDIAN -Iinclude/p96sdk -Isrc/rfb -I$(BUILD)
 
 # --- $VER: version string (AmigaOS convention: scanned straight out of the
 # binary by the Version/what commands, and doubles as the AUTOINIT
