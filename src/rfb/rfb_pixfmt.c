@@ -99,10 +99,18 @@ int rfb_pixfmt_is_r5g6b5(const rfb_pixfmt *pf)
  * two orders of magnitude more expensive, so doing it unconditionally
  * here (rather than pushing the caching decision onto every caller) is a
  * clear win even though it runs once per pixel too. */
+/* issue #76 refinement: the channel shifts are baked into the LUT
+ * entries at rebuild time (each entry stores the channel value already
+ * shifted into wire position), so per-pixel composition is three
+ * indexed loads and two ORs -- no variable-count shifts. That makes
+ * the shifts part of the cache identity: two formats sharing maxes but
+ * differing in shift layout (RGB vs BGR 32bpp, both max 255) must
+ * rebuild, where the unbaked LUT could share entries between them. */
 static struct {
     int valid;
     int true_colour;
     uint16_t red_max, green_max, blue_max;
+    uint8_t red_shift, green_shift, blue_shift;
     uint32_t r[32], g[64], b[32];
 } g_pixfmt_lut;
 
@@ -110,35 +118,53 @@ static void rebuild_pixfmt_lut(const rfb_pixfmt *dst)
 {
     int i;
     for (i = 0; i < 32; i++)
-        g_pixfmt_lut.r[i] = dst->red_max ? ((uint32_t)i * dst->red_max) / 31 : 0;
+        g_pixfmt_lut.r[i] = (dst->red_max ? ((uint32_t)i * dst->red_max) / 31 : 0)
+                            << dst->red_shift;
     for (i = 0; i < 64; i++)
-        g_pixfmt_lut.g[i] = dst->green_max ? ((uint32_t)i * dst->green_max) / 63 : 0;
+        g_pixfmt_lut.g[i] = (dst->green_max ? ((uint32_t)i * dst->green_max) / 63 : 0)
+                            << dst->green_shift;
     for (i = 0; i < 32; i++)
-        g_pixfmt_lut.b[i] = dst->blue_max ? ((uint32_t)i * dst->blue_max) / 31 : 0;
+        g_pixfmt_lut.b[i] = (dst->blue_max ? ((uint32_t)i * dst->blue_max) / 31 : 0)
+                            << dst->blue_shift;
     g_pixfmt_lut.valid       = 1;
     g_pixfmt_lut.true_colour = dst->true_colour;
     g_pixfmt_lut.red_max     = dst->red_max;
     g_pixfmt_lut.green_max   = dst->green_max;
     g_pixfmt_lut.blue_max    = dst->blue_max;
+    g_pixfmt_lut.red_shift   = dst->red_shift;
+    g_pixfmt_lut.green_shift = dst->green_shift;
+    g_pixfmt_lut.blue_shift  = dst->blue_shift;
+}
+
+/* Rebuild the LUT if `dst` isn't what it currently describes. Callers on
+ * per-pixel paths run this ONCE up front (issue #76) and then use
+ * convert_pixel_nocheck below; standalone one-shot callers just use
+ * rfb_pixfmt_convert_pixel, which still checks per call. */
+static void ensure_pixfmt_lut(const rfb_pixfmt *dst)
+{
+    if (!g_pixfmt_lut.valid || g_pixfmt_lut.true_colour != dst->true_colour ||
+        g_pixfmt_lut.red_max != dst->red_max || g_pixfmt_lut.green_max != dst->green_max ||
+        g_pixfmt_lut.blue_max != dst->blue_max ||
+        g_pixfmt_lut.red_shift != dst->red_shift ||
+        g_pixfmt_lut.green_shift != dst->green_shift ||
+        g_pixfmt_lut.blue_shift != dst->blue_shift)
+        rebuild_pixfmt_lut(dst);
+}
+
+static uint32_t convert_pixel_nocheck(uint16_t src_r5g6b5)
+{
+    return g_pixfmt_lut.r[(src_r5g6b5 >> 11) & 0x1Fu] |
+           g_pixfmt_lut.g[(src_r5g6b5 >> 5)  & 0x3Fu] |
+           g_pixfmt_lut.b[ src_r5g6b5        & 0x1Fu];
 }
 
 uint32_t rfb_pixfmt_convert_pixel(uint16_t src_r5g6b5, const rfb_pixfmt *dst)
 {
-    uint32_t r5 = (src_r5g6b5 >> 11) & 0x1Fu;
-    uint32_t g6 = (src_r5g6b5 >> 5)  & 0x3Fu;
-    uint32_t b5 =  src_r5g6b5        & 0x1Fu;
-
     if (!dst->true_colour)
         return 0;
 
-    if (!g_pixfmt_lut.valid || g_pixfmt_lut.true_colour != dst->true_colour ||
-        g_pixfmt_lut.red_max != dst->red_max || g_pixfmt_lut.green_max != dst->green_max ||
-        g_pixfmt_lut.blue_max != dst->blue_max)
-        rebuild_pixfmt_lut(dst);
-
-    return (g_pixfmt_lut.r[r5] << dst->red_shift) |
-           (g_pixfmt_lut.g[g6] << dst->green_shift) |
-           (g_pixfmt_lut.b[b5] << dst->blue_shift);
+    ensure_pixfmt_lut(dst);
+    return convert_pixel_nocheck(src_r5g6b5);
 }
 
 uint32_t rfb_pixfmt_convert_clut_pixel(uint8_t index, const uint8_t clut[][3],
@@ -229,16 +255,59 @@ void rfb_pixfmt_pack_pixel(uint32_t v, const rfb_pixfmt *dst, uint8_t *o)
     }
 }
 
+/* issue #76: the LUT validity check runs once per row (not per pixel)
+ * and the bytespp/endianness dispatch is hoisted out of the loop, same
+ * shape as rfb_pixfmt_convert_clut_row -- with the shifts baked into
+ * the LUT (rebuild_pixfmt_lut above), per-pixel work is one source
+ * load, three indexed loads, two ORs, and the packed store (a native
+ * move.w/move.l on the m68k build, see rfb_types.h). */
 void rfb_pixfmt_convert_row(const uint8_t *src, size_t npixels,
                             const rfb_pixfmt *dst, uint8_t *out)
 {
-    size_t bpp = rfb_pixfmt_bytespp(dst);
     size_t i;
 
-    for (i = 0; i < npixels; i++) {
-        uint16_t s = rfb_get_u16(src + i * 2);
-        uint32_t v = rfb_pixfmt_convert_pixel(s, dst);
-        rfb_pixfmt_pack_pixel(v, dst, out + i * bpp);
+    if (!dst->true_colour) {
+        /* Same "colour-map clients unsupported, convert to 0" convention
+         * as rfb_pixfmt_convert_pixel. */
+        memset(out, 0, npixels * rfb_pixfmt_bytespp(dst));
+        return;
+    }
+
+    ensure_pixfmt_lut(dst);
+
+    switch (rfb_pixfmt_bytespp(dst)) {
+    case 1:
+        for (i = 0; i < npixels; i++)
+            out[i] = (uint8_t)convert_pixel_nocheck(rfb_get_u16(src + i * 2));
+        break;
+    case 2:
+        if (dst->big_endian) {
+            for (i = 0; i < npixels; i++)
+                rfb_put_u16(out + i * 2,
+                            (uint16_t)convert_pixel_nocheck(rfb_get_u16(src + i * 2)));
+        } else {
+            for (i = 0; i < npixels; i++) {
+                uint32_t v = convert_pixel_nocheck(rfb_get_u16(src + i * 2));
+                out[i * 2]     = (uint8_t)v;
+                out[i * 2 + 1] = (uint8_t)(v >> 8);
+            }
+        }
+        break;
+    default: /* 4 */
+        if (dst->big_endian) {
+            for (i = 0; i < npixels; i++)
+                rfb_put_u32(out + i * 4,
+                            convert_pixel_nocheck(rfb_get_u16(src + i * 2)));
+        } else {
+            for (i = 0; i < npixels; i++) {
+                uint32_t v = convert_pixel_nocheck(rfb_get_u16(src + i * 2));
+                out[i * 4]     = (uint8_t)v;
+                out[i * 4 + 1] = (uint8_t)(v >> 8);
+                out[i * 4 + 2] = (uint8_t)(v >> 16);
+                out[i * 4 + 3] = (uint8_t)(v >> 24);
+            }
+        }
+        break;
     }
 }
 

@@ -131,15 +131,67 @@ static void test_pixfmt_convert_cache_across_format_switches(void)
     CHECK(rfb_pixfmt_convert_pixel(0xF800, &rgb555)   == (31u << 10));
 
     /* Same red/green/blue_max as a8r8g8b8 but different shifts (e.g. a
-     * client that wants ABGR instead of ARGB byte order) -- the cache key
-     * deliberately excludes shifts (they're applied fresh every call, not
-     * baked into the cached table), so this must NOT trigger a rebuild
-     * and must still shift correctly. */
+     * client that wants ABGR instead of ARGB byte order) -- since issue
+     * #76 the shifts are BAKED into the cached table (per-pixel work is
+     * three loads and two ORs, no variable shifts), so shifts are part
+     * of the cache key and this MUST trigger a rebuild: each format has
+     * to get its own correctly-shifted values, alternating or not. */
     {
         rfb_pixfmt abgr = a8r8g8b8;
         abgr.red_shift = 0; abgr.blue_shift = 16;
         CHECK(rfb_pixfmt_convert_pixel(0xF800, &a8r8g8b8) == (255u << 16));
         CHECK(rfb_pixfmt_convert_pixel(0xF800, &abgr)     == (255u << 0));
+    }
+}
+
+/* issue #76: rfb_pixfmt_convert_row's per-format specialised loops (and
+ * the shift-baked LUT behind them) must agree byte-exactly with the
+ * per-pixel reference path (rfb_pixfmt_convert_pixel + pack_pixel) for
+ * every bpp/endianness/shift-layout combination -- including cache
+ * invalidation when only the SHIFTS change between formats (RGB then
+ * BGR at identical maxes), which the shift-baking made part of the LUT
+ * identity. */
+static void test_convert_row_specialised(void)
+{
+    uint8_t src[257 * 2];
+    uint8_t want[257 * 4], got[257 * 4];
+    rfb_pixfmt fmts[5];
+    size_t f, i;
+
+    /* Source pixels covering all five-bit/six-bit channel patterns. */
+    for (i = 0; i < 257; i++)
+        rfb_put_u16(src + i * 2, (uint16_t)(i * 251));
+
+    rfb_pixfmt_a8r8g8b8(&fmts[0]);          /* 32bpp BE RGB */
+
+    rfb_pixfmt_a8r8g8b8(&fmts[1]);          /* 32bpp BE BGR: same maxes,
+                                             * different shifts -- exercises
+                                             * shift-aware invalidation */
+    fmts[1].red_shift = 0; fmts[1].blue_shift = 16;
+
+    rfb_pixfmt_a8r8g8b8(&fmts[2]);          /* 32bpp LE RGB */
+    fmts[2].big_endian = 0;
+
+    memset(&fmts[3], 0, sizeof(fmts[3]));   /* 16bpp LE R5G6B5 */
+    fmts[3].bits_per_pixel = 16; fmts[3].depth = 16; fmts[3].true_colour = 1;
+    fmts[3].red_max = 31; fmts[3].green_max = 63; fmts[3].blue_max = 31;
+    fmts[3].red_shift = 11; fmts[3].green_shift = 5; fmts[3].blue_shift = 0;
+
+    memset(&fmts[4], 0, sizeof(fmts[4]));   /* 8bpp BGR233-ish */
+    fmts[4].bits_per_pixel = 8; fmts[4].depth = 8; fmts[4].true_colour = 1;
+    fmts[4].red_max = 7; fmts[4].green_max = 7; fmts[4].blue_max = 3;
+    fmts[4].red_shift = 0; fmts[4].green_shift = 3; fmts[4].blue_shift = 6;
+
+    for (f = 0; f < 5; f++) {
+        size_t bytespp = rfb_pixfmt_bytespp(&fmts[f]);
+
+        for (i = 0; i < 257; i++)
+            rfb_pixfmt_pack_pixel(
+                rfb_pixfmt_convert_pixel(rfb_get_u16(src + i * 2), &fmts[f]),
+                &fmts[f], want + i * bytespp);
+
+        rfb_pixfmt_convert_row(src, 257, &fmts[f], got);
+        CHECK(memcmp(got, want, 257 * bytespp) == 0);
     }
 }
 
@@ -399,6 +451,7 @@ int main(void)
     test_pixfmt_serialise();
     test_pixfmt_convert();
     test_pixfmt_convert_cache_across_format_switches();
+    test_convert_row_specialised();
     test_clut_convert();
     test_clut_lut();
     test_server_init();
