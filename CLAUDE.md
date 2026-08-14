@@ -110,8 +110,7 @@ don't relitigate) and `docs/implementation-plan.md` (phases, reused assets).
   and as IPv4 `*:1234` (with `[::1]` never connecting) on another
   (2026-07-26) — try `127.0.0.1` first, fall back to `::1`, or check
   with `lsof -nP -iTCP:1234`. Verified live end-to-end with
-  `tools/probe/serialtest.c`. See also the `amiberry-live-testing`
-  skill (`.claude/skills/`) for the full live-test workflow. The `/wait`
+  `tools/probe/serialtest.c`. The `/wait`
   suffix (the GUI's "wait for connection" option, producing
   `TCP://0.0.0.0:1234/wait`) has worked for Simon before and is fine to
   use — the SIGABRT seen once was from switching to it on an already-
