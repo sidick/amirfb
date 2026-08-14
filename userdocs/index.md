@@ -18,11 +18,12 @@ a VNC client at the machine and you are looking at Workbench.
 **Status:** pre-release (version 0.1, under active development). The
 core is working end-to-end today — a headless boot straight onto the
 driver, live Workbench over VNC, full mouse and keyboard control,
-optional VNC password authentication — and a shareable test archive
-exists for trying it. There has been no formal release yet, and some
-planned features (ZRLE encoding, clipboard sync, a preferences editor)
-are still to come; the documented limits are stated honestly on each
-page rather than left as silent gaps.
+clipboard paste from client to Amiga, optional VNC password
+authentication — and a shareable test archive exists for trying it.
+There has been no formal release yet, and some planned features (ZRLE
+encoding, Amiga-to-client clipboard copy, a preferences editor) are
+still to come; the documented limits are stated honestly on each page
+rather than left as silent gaps.
 
 ## Where to start
 

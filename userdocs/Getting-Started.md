@@ -32,6 +32,15 @@ and real key down/up events through your Amiga keymap. The **Super /
 Windows / Command keys act as the left and right Amiga keys**, so
 Amiga-key shortcuts work from any keyboard.
 
+Text copied on your desktop can be **pasted into the Amiga**: when your
+VNC viewer sends its clipboard (most do so automatically on copy, or
+with an explicit "send clipboard" action), the text lands on the
+Amiga's clipboard as standard FTXT — paste it in any
+clipboard-aware Amiga application as usual. Line endings are converted
+for you, and pastes larger than 16KB are ignored rather than
+truncated. The other direction (copying on the Amiga and pasting on
+your desktop) is not implemented yet.
+
 ## Screen mode switches
 
 When the Amiga switches modes (a game opens its own screen, you change

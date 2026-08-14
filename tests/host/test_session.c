@@ -94,7 +94,8 @@ static void sink_fill_random(void *ctx, uint8_t *buf, size_t len)
 
 static const rfb_session_ops OPS = {
     sink_write, sink_update, sink_key, sink_pointer,
-    sink_pixfmt, sink_encodings, sink_fill_random
+    sink_pixfmt, sink_encodings, sink_fill_random,
+    NULL /* on_cut_text: legacy discard behaviour, covered explicitly */
 };
 
 static void cfg_800x600(rfb_session_cfg *cfg)
@@ -228,16 +229,106 @@ static void test_handshake_38(int dribble)
  * established, discarding handshake specifics already covered by
  * test_handshake_38 -- shared setup for the DesktopSize/SetDesktopSize
  * tests below (issue #13). */
-static void establish_38(rfb_session *s, rfb_session_cfg *cfg)
+static void establish_38_ops(rfb_session *s, rfb_session_cfg *cfg,
+                             const rfb_session_ops *ops)
 {
     uint8_t b;
-    CHECK(rfb_session_start(s, cfg, &OPS, NULL) == 0);
+    CHECK(rfb_session_start(s, cfg, ops, NULL) == 0);
     CHECK(rfb_session_input(s, (const uint8_t *)"RFB 003.008\n", 12) == 0);
     b = RFB_SEC_NONE;
     CHECK(rfb_session_input(s, &b, 1) == 0);
     b = 1;
     CHECK(rfb_session_input(s, &b, 1) == 0);
     CHECK(rfb_session_established(s));
+}
+
+static void establish_38(rfb_session *s, rfb_session_cfg *cfg)
+{
+    establish_38_ops(s, cfg, &OPS);
+}
+
+/* issue #79: ClientCutText collection into a caller-supplied buffer. */
+static struct {
+    uint8_t text[32];
+    size_t len;
+    int count;
+} cutsink;
+
+static void sink_cut_text(void *ctx, const uint8_t *text, size_t len)
+{
+    (void)ctx;
+    cutsink.count++;
+    cutsink.len = len;
+    if (len <= sizeof(cutsink.text))
+        memcpy(cutsink.text, text, len);
+}
+
+static const rfb_session_ops OPS_CUT = {
+    sink_write, sink_update, sink_key, sink_pointer,
+    sink_pixfmt, sink_encodings, sink_fill_random, sink_cut_text
+};
+
+static void test_cut_text_collected(int dribble)
+{
+    rfb_session s;
+    rfb_session_cfg cfg;
+    uint8_t cutbuf[16];
+    uint8_t msg[8 + 20 + 6];
+
+    reset_sink();
+    memset(&cutsink, 0, sizeof(cutsink));
+    cfg_800x600(&cfg);
+    cfg.cut_text_buf = cutbuf;
+    cfg.cut_text_cap = sizeof(cutbuf);
+    establish_38_ops(&s, &cfg, &OPS_CUT);
+
+    /* Exact-cap payload delivered, and the following message still
+     * parses (proves the collect state hands back cleanly). */
+    msg[0] = RFB_MSG_CLIENT_CUT_TEXT;
+    msg[1] = msg[2] = msg[3] = 0;
+    rfb_put_u32(msg + 4, 16);
+    memcpy(msg + 8, "hello amiga clip", 16);
+    msg[24] = RFB_MSG_POINTER_EVENT;
+    msg[25] = 0;
+    rfb_put_u16(msg + 26, 3); rfb_put_u16(msg + 28, 4);
+    CHECK(feed(&s, msg, 8 + 16 + 6, dribble) == 0);
+    CHECK(cutsink.count == 1);
+    CHECK(cutsink.len == 16);
+    CHECK(memcmp(cutsink.text, "hello amiga clip", 16) == 0);
+    CHECK(sink.pointers == 1 && sink.last_x == 3 && sink.last_y == 4);
+
+    /* One byte over the cap: dropped WHOLE (no callback, no truncated
+     * delivery), and the parser stays in sync for the next message. */
+    rfb_put_u32(msg + 4, 17);
+    memcpy(msg + 8, "hello amiga clip!", 17);
+    msg[25] = RFB_MSG_POINTER_EVENT;
+    msg[26] = 0;
+    rfb_put_u16(msg + 27, 5); rfb_put_u16(msg + 29, 6);
+    CHECK(feed(&s, msg, 8 + 17 + 6, dribble) == 0);
+    CHECK(cutsink.count == 1);
+    CHECK(sink.pointers == 2 && sink.last_x == 5 && sink.last_y == 6);
+
+    /* Negative length -- the ExtendedClipboard escape (|len| gives the
+     * byte count). We never advertise the pseudo-encoding, so exactly
+     * |len| bytes are skipped and the stream stays in sync -- the old
+     * unsigned read would have tried to skip ~4GB here. */
+    rfb_put_u32(msg + 4, (uint32_t)-8);
+    memset(msg + 8, 0xEE, 8);
+    msg[16] = RFB_MSG_POINTER_EVENT;
+    msg[17] = 0;
+    rfb_put_u16(msg + 18, 7); rfb_put_u16(msg + 20, 8);
+    CHECK(feed(&s, msg, 8 + 8 + 6, dribble) == 0);
+    CHECK(cutsink.count == 1);
+    CHECK(sink.pointers == 3 && sink.last_x == 7 && sink.last_y == 8);
+
+    /* Zero length: no callback, no state disturbance. */
+    rfb_put_u32(msg + 4, 0);
+    msg[8] = RFB_MSG_POINTER_EVENT;
+    msg[9] = 0;
+    rfb_put_u16(msg + 10, 9); rfb_put_u16(msg + 12, 10);
+    CHECK(feed(&s, msg, 8 + 6, dribble) == 0);
+    CHECK(cutsink.count == 1);
+    CHECK(sink.pointers == 4 && sink.last_x == 9 && sink.last_y == 10);
 }
 
 static void set_encodings(rfb_session *s, const int32_t *encs, size_t n)
@@ -661,6 +752,8 @@ int main(void)
     test_set_desktop_size_declined(0);
     test_set_desktop_size_declined(1);      /* dribble */
     test_set_desktop_size_zero_screens();
+    test_cut_text_collected(0);
+    test_cut_text_collected(1);
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

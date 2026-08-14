@@ -12,7 +12,8 @@ enum {
     ST_WAIT_CLIENT_INIT,
     ST_MSG_HEADER,          /* collecting the fixed part of a message */
     ST_MSG_ENCODINGS,       /* draining SetEncodings entries */
-    ST_MSG_SKIP,            /* discarding ClientCutText payload */
+    ST_MSG_SKIP,            /* discarding an unconsumed/oversized payload */
+    ST_MSG_CUT_TEXT,        /* collecting ClientCutText into cfg.cut_text_buf */
     ST_MSG_SKIP_DESKTOP_SIZE, /* discarding SetDesktopSize's screen array,
                                * then declining it (issue #13) */
     ST_DEAD
@@ -320,9 +321,41 @@ static int dispatch_msg(rfb_session *s)
             s->ops->on_pointer(s->ctx, m[1],
                                rfb_get_u16(m + 2), rfb_get_u16(m + 4));
         break;
-    case RFB_MSG_CLIENT_CUT_TEXT:
-        /* Text is discarded until clipboard support (proposal: later). */
-        s->skip_remaining = rfb_get_u32(m + 4);
+    case RFB_MSG_CLIENT_CUT_TEXT: {
+        uint32_t len32 = rfb_get_u32(m + 4);
+
+        /* issue #79: a NEGATIVE length is the ExtendedClipboard escape
+         * (the absolute value is the byte count of the extension
+         * payload). We never advertise that pseudo-encoding, so no
+         * conformant client should send one -- but reading it as an
+         * unsigned skip length (the old behaviour) would wedge the
+         * session in a ~4GB discard; skip exactly |len| instead. */
+        if (len32 & 0x80000000u) {
+            s->skip_remaining = (uint32_t)(-(int32_t)len32);
+            if (s->skip_remaining) {
+                s->state = ST_MSG_SKIP;
+                s->inlen = 0;
+                s->need = 0;
+                return 0;
+            }
+            break;
+        }
+
+        /* Collect only when a consumer exists AND the payload fits --
+         * an oversized paste is dropped whole (see on_cut_text's doc
+         * comment: never truncated), same discard path as before
+         * clipboard support existed. */
+        if (len32 > 0 && len32 <= s->cfg.cut_text_cap &&
+            s->cfg.cut_text_buf && s->ops->on_cut_text) {
+            s->cut_total = len32;
+            s->cut_remaining = len32;
+            s->state = ST_MSG_CUT_TEXT;
+            s->inlen = 0;
+            s->need = 0;
+            return 0;
+        }
+
+        s->skip_remaining = len32;
         if (s->skip_remaining) {
             s->state = ST_MSG_SKIP;
             s->inlen = 0;
@@ -330,6 +363,7 @@ static int dispatch_msg(rfb_session *s)
             return 0;
         }
         break;
+    }
     case RFB_MSG_SET_DESKTOP_SIZE:
         /* Always declined (see decline_set_desktop_size) -- the request's
          * own requested width/height/screen-layout is irrelevant, so it's
@@ -368,6 +402,30 @@ int rfb_session_input(rfb_session *s, const uint8_t *data, size_t len)
          * additionally declines the request once its payload is fully
          * drained (state is reset to ST_MSG_HEADER first so sess_write's
          * own ST_DEAD-on-failure path, if it fires, is the final word). */
+        /* Bulk-collect path for ClientCutText (issue #79): straight into
+         * the caller's buffer, no inbuf involvement (payloads routinely
+         * exceed inbuf), same shape as the skip path below. The callback
+         * fires only once the whole payload has arrived, with the state
+         * already reset -- so a callback that itself feeds more input or
+         * errors leaves the machine coherent. */
+        if (s->state == ST_MSG_CUT_TEXT) {
+            take = len < s->cut_remaining ? len : s->cut_remaining;
+            memcpy(s->cfg.cut_text_buf + (s->cut_total - s->cut_remaining),
+                   data, take);
+            data += take;
+            len -= take;
+            s->cut_remaining -= (uint32_t)take;
+            if (s->cut_remaining == 0) {
+                s->state = ST_MSG_HEADER;
+                s->inlen = 0;
+                s->need = 1;
+                if (s->ops->on_cut_text)
+                    s->ops->on_cut_text(s->ctx, s->cfg.cut_text_buf,
+                                        (size_t)s->cut_total);
+            }
+            continue;
+        }
+
         if (s->state == ST_MSG_SKIP || s->state == ST_MSG_SKIP_DESKTOP_SIZE) {
             int is_desktop_size = (s->state == ST_MSG_SKIP_DESKTOP_SIZE);
 

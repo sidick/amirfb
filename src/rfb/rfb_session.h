@@ -44,6 +44,21 @@ typedef struct rfb_session_ops {
      * ceiling is a password-derived 56-bit DES key -- just not trivially
      * predictable/replayable across connections. */
     void (*fill_random)(void *ctx, uint8_t *buf, size_t len);
+
+    /* issue #79: a complete ClientCutText payload has been collected into
+     * cfg->cut_text_buf (raw Latin-1 wire bytes, NOT NUL-terminated --
+     * len is the only length authority; RFC 6143 says bare-LF line
+     * endings and no NULs, but the callback sees whatever the client
+     * really sent). Only ever called when cfg->cut_text_buf is set and
+     * the payload fit cfg->cut_text_cap -- oversized payloads are
+     * dropped whole (never truncated: a silently-cut-short paste is
+     * worse than no paste), and ExtendedClipboard negative-length
+     * messages are skipped entirely (we never advertise that
+     * pseudo-encoding). NULL to ignore, like every other callback.
+     * Declared LAST deliberately: existing positional initializers of
+     * this struct (the host tests') stay valid with it defaulting to
+     * NULL. */
+    void (*on_cut_text)(void *ctx, const uint8_t *text, size_t len);
 } rfb_session_ops;
 
 typedef struct rfb_session_cfg {
@@ -58,6 +73,15 @@ typedef struct rfb_session_cfg {
      * (never both): only the first 8 bytes matter (DES key length),
      * zero-padded if shorter. Must outlive the session. */
     const char *password;
+
+    /* issue #79: caller-owned buffer ClientCutText payloads are collected
+     * into (must outlive the session). NULL/0 restores the old behaviour
+     * (payloads discarded). Caller-owned rather than embedded here
+     * because rfb_session itself is small enough to live on a ~8KB
+     * NP_StackSize process stack (and does, in serve_connection) -- a
+     * paste-sized buffer inside the struct would blow that. */
+    uint8_t *cut_text_buf;
+    size_t cut_text_cap;
 } rfb_session_cfg;
 
 typedef struct rfb_session {
@@ -87,7 +111,9 @@ typedef struct rfb_session {
     size_t inlen;
     size_t need;
     uint32_t enc_remaining;     /* SetEncodings entries still to consume */
-    uint32_t skip_remaining;    /* ClientCutText payload bytes to discard */
+    uint32_t skip_remaining;    /* oversized/unconsumed payload bytes to discard */
+    uint32_t cut_remaining;     /* ClientCutText payload bytes still to collect */
+    uint32_t cut_total;         /* ...and the payload's full length */
     uint8_t auth_challenge[16]; /* only valid once VNC Auth challenge sent */
 } rfb_session;
 

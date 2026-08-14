@@ -25,6 +25,7 @@
 #include <intuition/intuitionbase.h>
 #include <devices/input.h>
 #include <devices/inputevent.h>
+#include <devices/clipboard.h>
 
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -1356,6 +1357,122 @@ static void amirfb_send_rawmouse(WORD dx, WORD dy, UWORD qualifier, UWORD code)
                 (LONG)g_input_req->io_Error, (LONG)dx, (LONG)dy, (LONG)qualifier, (LONG)code);
 }
 
+/* ---- clipboard.device: inbound paste (issue #79 increment 1) ------------
+ *
+ * ClientCutText -> IFF FTXT -> clipboard.device unit 0, per the RKRM
+ * Devices clipboard chapter's own CBWriteFTXT pattern: a CMD_WRITE
+ * sequence (FORM/len/FTXT/CHRS/len header, then the text, then a pad
+ * byte for odd lengths) followed by CMD_UPDATE, all synchronous DoIO
+ * from this task -- fast per the RKRM's "be fast, other tasks can't use
+ * the unit while you're writing" rule (the data is already in RAM and
+ * bounded by AMIRFB_CUT_TEXT_MAX). Unit 0 is the convention; the RKRM's
+ * "never write unit 0 unless the user requests it (e.g. selecting COPY
+ * or CUT)" is satisfied here: a ClientCutText IS the user's copy
+ * gesture, just performed on the client end.
+ *
+ * Outbound (Amiga -> client, CBD_CHANGEHOOK) is increment 2, not here.
+ * ExtendedClipboard is deliberately unsupported (rfb_session.c skips its
+ * negative-length messages); we never advertise the pseudo-encoding.
+ *
+ * Opened once at task startup like input.device -- non-fatal if it
+ * fails: pastes just no-op (on_cut_text checks g_clip_req). */
+static struct MsgPort *g_clip_port;
+static struct IOClipReq *g_clip_req;
+
+/* 16KB cap (see issue #79's sizing note): larger pastes are dropped
+ * WHOLE by rfb_session (never truncated -- a silently-cut-short paste
+ * is worse than no paste). Static, like every other buffer here (the
+ * process stack is 8KB). */
+#define AMIRFB_CUT_TEXT_MAX 16384
+static uint8_t g_cut_text_buf[AMIRFB_CUT_TEXT_MAX];
+
+static void amirfb_clipboard_open(void)
+{
+    g_clip_port = CreateMsgPort();
+    if (!g_clip_port) {
+        KPrintF((CONST_STRPTR)"amirfb: amirfb_clipboard_open: CreateMsgPort failed\n");
+        return;
+    }
+    g_clip_req = (struct IOClipReq *)CreateIORequest(g_clip_port,
+                                                     sizeof(struct IOClipReq));
+    if (!g_clip_req) {
+        KPrintF((CONST_STRPTR)"amirfb: amirfb_clipboard_open: CreateIORequest failed\n");
+        return;
+    }
+    if (OpenDevice((STRPTR)"clipboard.device", 0,
+                   (struct IORequest *)g_clip_req, 0) != 0) {
+        KPrintF((CONST_STRPTR)"amirfb: amirfb_clipboard_open: OpenDevice failed -- "
+                "client pastes will be ignored\n");
+        DeleteIORequest((struct IORequest *)g_clip_req);
+        g_clip_req = NULL;
+    }
+}
+
+static int amirfb_clip_write(const uint8_t *data, ULONG len)
+{
+    g_clip_req->io_Command = CMD_WRITE;
+    g_clip_req->io_Data    = (STRPTR)data;
+    g_clip_req->io_Length  = (LONG)len;
+    DoIO((struct IORequest *)g_clip_req);
+    return g_clip_req->io_Error ? -1 : 0;
+}
+
+static void amirfb_clipboard_write_ftxt(const uint8_t *text, size_t len)
+{
+    uint8_t hdr[20];
+    static const uint8_t pad = 0;
+    uint32_t padded = (uint32_t)((len + 1) & ~(size_t)1);
+
+    if (!g_clip_req)
+        return;
+
+    /* FORM <4+8+padded> FTXT CHRS <len> -- big-endian IFF, so the
+     * rfb_put helpers are exactly right here too. */
+    memcpy(hdr + 0, "FORM", 4);
+    rfb_put_u32(hdr + 4, 4 + 8 + padded);
+    memcpy(hdr + 8, "FTXT", 4);
+    memcpy(hdr + 12, "CHRS", 4);
+    rfb_put_u32(hdr + 16, (uint32_t)len);
+
+    g_clip_req->io_Offset = 0;
+    g_clip_req->io_Error  = 0;
+    g_clip_req->io_ClipID = 0;
+
+    if (amirfb_clip_write(hdr, sizeof(hdr)) < 0 ||
+        amirfb_clip_write(text, (ULONG)len) < 0 ||
+        (len & 1 && amirfb_clip_write(&pad, 1) < 0)) {
+        KPrintF((CONST_STRPTR)"amirfb: clipboard write failed, io_Error=%ld\n",
+                (LONG)g_clip_req->io_Error);
+        return;
+    }
+
+    g_clip_req->io_Command = CMD_UPDATE;
+    DoIO((struct IORequest *)g_clip_req);
+    if (g_clip_req->io_Error)
+        KPrintF((CONST_STRPTR)"amirfb: clipboard CMD_UPDATE failed, io_Error=%ld\n",
+                (LONG)g_clip_req->io_Error);
+}
+
+static void on_cut_text(void *ctx, const uint8_t *text, size_t len)
+{
+    /* text always points at g_cut_text_buf (cfg.cut_text_buf), so the
+     * CR/NUL strip can compact in place: RFC 6143 mandates bare-LF text
+     * with no NULs, but real clients aren't uniformly obedient, and
+     * stray CRs paste as visible garbage in an Amiga editor. */
+    uint8_t *buf = (uint8_t *)text;
+    size_t r, w = 0;
+
+    (void)ctx;
+
+    for (r = 0; r < len; r++) {
+        if (buf[r] != '\r' && buf[r] != '\0')
+            buf[w++] = buf[r];
+    }
+    if (w == 0)
+        return;
+    amirfb_clipboard_write_ftxt(buf, w);
+}
+
 /* Per-connection: reset in serve_connection for each new client so a
  * fresh session doesn't inherit a stale button-transition baseline. */
 static UBYTE g_last_buttons;
@@ -1828,6 +1945,10 @@ static int serve_connection(int fd)
      * treats NULL and "" identically, so passing this unconditionally
      * (rather than NULL-if-empty) is fine. */
     cfg.password = g_amirfb_password;
+    /* issue #79: ClientCutText payloads collect here; oversized pastes
+     * are dropped whole by the session (see on_cut_text's contract). */
+    cfg.cut_text_buf = g_cut_text_buf;
+    cfg.cut_text_cap = sizeof(g_cut_text_buf);
 
     memset(&ops, 0, sizeof(ops));
     ops.write               = sock_write;
@@ -1837,6 +1958,7 @@ static int serve_connection(int fd)
     ops.on_key              = on_key;
     ops.on_encodings        = on_encodings;
     ops.fill_random         = amirfb_fill_random;
+    ops.on_cut_text         = on_cut_text;
 
     g_last_buttons = 0;
     memset(g_held_keys, 0, sizeof(g_held_keys));
@@ -2151,6 +2273,9 @@ void AmirfbServerTask(void)
     /* Non-fatal if this fails: pointer injection just won't do anything
      * (on_pointer no-ops without g_input_req), everything else still works. */
     amirfb_input_open();
+
+    /* Non-fatal too: client pastes just no-op without it (issue #79). */
+    amirfb_clipboard_open();
 
     /* Non-fatal if this fails: on_key's MapANSI() path treats a NULL
      * KeymapBase as "ungeneratable" and drops the character (fixed-table
