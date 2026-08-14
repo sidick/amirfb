@@ -1527,29 +1527,61 @@ static void AmirfbBlitPattern(struct BoardInfo *bi __asm("a0"),
     amirfb_push_generic_dirty(bi, ri, x, y, w, h);
 }
 
-/* struct Line (boardinfo.h) is Bresenham-parameterised (start point +
- * pixel count + per-step deltas/error terms), not simple endpoints, so
- * there's no exact rect to read off it directly. Rather than replicate
- * the stepping algorithm just to compute a dirty bound, use a
- * deliberately generous square of side 2*Length+1 centred on the start
- * point: always a safe superset (the actual line can move at most
- * Length pixels from its start along either axis, by definition), just
- * not a tight one. DrawLine is relatively infrequent in normal GUI use
- * (window borders, drag outlines) compared to FillRect/BlitTemplate, so
- * the extra re-encoded area this costs is a reasonable trade against the
- * risk of a subtle bug in a hand-rolled Bresenham bound. */
+/* issue #76 (replacing the original deliberately-generous
+ * (2*Length+1)^2 square, which re-encoded ~160K pixels for a 200px
+ * diagonal): struct Line's segment geometry is documented well enough
+ * to bound the dirty rect directionally without replicating Bresenham
+ * (p96-driver-development skill, functions-blitter.md): (X,Y) is the
+ * SEGMENT start, Length is the segment's extent in pixels along the
+ * MAJOR axis, Horizontal says which axis that is, and lDelta/sDelta
+ * are the whole line's major/minor deltas WITH SIGN -- so the segment
+ * extends Length pixels from the start toward sign(lDelta) along the
+ * major axis, and toward sign(sDelta) along the minor axis by at most
+ * |sDelta|*Length/|lDelta| pixels plus Bresenham rounding. The +2
+ * slack covers that rounding (the per-step minor position is within
+ * +-1 of the exact slope line, plus the inclusive start pixel); minor
+ * extent can also never exceed the major extent (|sDelta| <= |lDelta|
+ * by construction), which doubles as the |lDelta|==0 degenerate-case
+ * bound. Still a superset, just a directional slope-shaped one: a
+ * near-horizontal window border now dirties Length x ~3 instead of
+ * (2*Length+1)^2, and amirfb_clamp_to_screen still handles any
+ * off-screen overhang. */
 static void AmirfbDrawLine(struct BoardInfo *bi __asm("a0"),
                           struct RenderInfo *ri __asm("a1"),
                           struct Line *line __asm("a2"),
                           UBYTE mask __asm("d0"), RGBFTYPE format __asm("d7"))
 {
-    WORD span;
+    WORD len, labs, sabs, minor_span;
+    WORD x0, y0, w, h;
 
     bi->DrawLineDefault(bi, ri, line, mask, format);
 
-    span = (WORD)line->Length;
-    amirfb_push_generic_dirty(bi, ri, (WORD)(line->X - span), (WORD)(line->Y - span),
-                              (WORD)(2 * span + 1), (WORD)(2 * span + 1));
+    len = (WORD)line->Length;
+    if (len < 1)
+        len = 1;
+
+    labs = (WORD)(line->lDelta < 0 ? -line->lDelta : line->lDelta);
+    sabs = (WORD)(line->sDelta < 0 ? -line->sDelta : line->sDelta);
+
+    if (labs > 0)
+        minor_span = (WORD)(((LONG)sabs * len) / labs + 2);
+    else
+        minor_span = len;
+    if (minor_span > len)
+        minor_span = len;
+
+    if (line->Horizontal) {
+        x0 = (WORD)(line->lDelta < 0 ? line->X - (len - 1) : line->X);
+        y0 = (WORD)(line->sDelta < 0 ? line->Y - (minor_span - 1) : line->Y);
+        w = len;
+        h = minor_span;
+    } else {
+        y0 = (WORD)(line->lDelta < 0 ? line->Y - (len - 1) : line->Y);
+        x0 = (WORD)(line->sDelta < 0 ? line->X - (minor_span - 1) : line->X);
+        w = minor_span;
+        h = len;
+    }
+    amirfb_push_generic_dirty(bi, ri, x0, y0, w, h);
 }
 
 /* "PASSWORD=" prefix match + copy, truncating to fit -- no strncmp/strlen
