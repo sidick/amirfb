@@ -255,19 +255,53 @@ static uint32_t g_tile_hashes[AMIRFB_TILE_HASH_MAX_TILES];
  * chunk stays safe regardless of host speed. */
 #define AMIRFB_TILE_HASH_CHUNK_TILES 32
 
-static void amirfb_tile_changed(void *ctx, uint16_t x, uint16_t y, uint16_t w, uint16_t h)
+/* issue #75: accumulator merging horizontally-adjacent changed tiles
+ * into one span before pushing. The chunked scan visits tiles in
+ * row-major order, so a scroll/repaint dirtying a run of tiles in one
+ * tile row used to cost one dirty_rec -- and downstream one complete
+ * FramebufferUpdate message, i.e. two send() calls -- PER TILE; merging
+ * turns a contiguous run into a single rec/message. Purely consumer-task
+ * state (lives on serve_connection's loop, passed as the scan callback's
+ * ctx and flushed right after each chunk call), so the interrupt-time
+ * hook producers and the issue-#53 Disable()/Enable() discipline are
+ * untouched. Spans never merge across chunk calls (each call flushes) or
+ * across the scan's wrap-around (the wrap changes y, failing the
+ * same-row check) -- both just cost an extra rec, never a wrong one. */
+struct amirfb_tile_span {
+    int have;
+    uint16_t x, y, w, h;
+};
+
+static void amirfb_tile_span_flush(struct amirfb_tile_span *span)
 {
     dirty_rec rec;
-    (void)ctx;
+
+    if (!span->have)
+        return;
+    span->have = 0;
     memset(&rec, 0, sizeof(rec));
     rec.op = DIRTY_OP_GENERIC;
-    rec.x = x; rec.y = y; rec.w = w; rec.h = h;
+    rec.x = span->x; rec.y = span->y; rec.w = span->w; rec.h = span->h;
     /* See the matching Disable()/Enable() comment in AmirfbServerPushDirty
      * (issue #53) -- this is the tile-hash scan's own push, the second
      * producer that needs to be mutually exclusive with card hooks. */
     Disable();
     dirty_queue_push(&g_dirty_queue, &rec);
     Enable();
+}
+
+static void amirfb_tile_changed(void *ctx, uint16_t x, uint16_t y, uint16_t w, uint16_t h)
+{
+    struct amirfb_tile_span *span = ctx;
+
+    if (span->have && y == span->y && h == span->h &&
+        x == (uint16_t)(span->x + span->w)) {
+        span->w = (uint16_t)(span->w + w);
+        return;
+    }
+    amirfb_tile_span_flush(span);
+    span->x = x; span->y = y; span->w = w; span->h = h;
+    span->have = 1;
 }
 
 struct conn {
@@ -697,12 +731,12 @@ static void amirfb_send_shadow_rect(struct conn *c, uint16_t x, uint16_t y,
  * would be several megabytes, non-viable against the proposal's stated
  * 4MB-fast-minimum floor. So instead of one call across the whole (x,y,w,h),
  * this slices it into single-tile-row-tall strips (RFB_HEXTILE_TILE_SIZE
- * pixels), each encoded into a small fixed buffer and sent as its own
- * complete one-rect FramebufferUpdate message -- bounding the buffer to a
- * fixed size regardless of how large the request is. RFC 6143 has no
- * requirement that a logical update stay in one message; a client
- * processes them sequentially, so this is invisible to any correct
- * decoder.
+ * pixels), each encoded into a small fixed buffer -- bounding the buffer
+ * to a fixed size regardless of how large the request is. Since issue
+ * #75 the strips all ship as rects of one FramebufferUpdate message
+ * (their count is knowable up front, see the function body) rather than
+ * each as its own complete one-rect message; either shape is fine by
+ * RFC 6143, this one just halves the send() calls.
  *
  * AMIRFB_HEXTILE_BUF_LEN is meant to be exactly the worst case for one such
  * strip at the widest registered mode and the largest pixel format we
@@ -735,27 +769,45 @@ static void amirfb_send_shadow_rect(struct conn *c, uint16_t x, uint16_t y,
 static void amirfb_send_shadow_rect_hextile(struct conn *c, uint16_t x, uint16_t y,
                                             uint16_t w, uint16_t h)
 {
-    static uint8_t buf[AMIRFB_HEXTILE_BUF_LEN];
+    /* 4 leading bytes reserved for the FramebufferUpdate header (issue
+     * #75) so the first strip goes out in the same send() as it. */
+    static uint8_t buf[4 + AMIRFB_HEXTILE_BUF_LEN];
     /* Uses c->width/c->fb_base, not fresh g_amirfb_active_geometry/
      * g_amirfb_active_fb reads -- see amirfb_send_shadow_rect's identical
      * comment. */
     size_t stride = (size_t)c->width * AMIRFB_BYTESPERPIXEL;
+    /* issue #75: the strip count is known up front, so all strips ship
+     * as rects of ONE FramebufferUpdate message (header written once,
+     * nrects = strips) instead of each strip being its own complete
+     * one-rect message -- halving the send() count on a path where
+     * bsdsocket per-call overhead is comparable to the bytes moved (see
+     * AMIRFB_ROW_BATCH_BYTES's own comment). Still one bounded-buffer
+     * encode+send per strip; a mid-message sock_write failure just
+     * abandons the message, fine because a failed send means the
+     * connection is dead (serve_connection tears it down, never resumes
+     * the stream). */
+    uint16_t nstrips = (uint16_t)((h + RFB_HEXTILE_TILE_SIZE - 1) / RFB_HEXTILE_TILE_SIZE);
     uint16_t row = 0;
+    int first = 1;
 
     while (row < h) {
         uint16_t this_h = (uint16_t)(h - row);
-        uint8_t hdr[4];
         size_t n;
 
         if (this_h > RFB_HEXTILE_TILE_SIZE)
             this_h = RFB_HEXTILE_TILE_SIZE;
 
-        n = rfb_encode_hextile(buf, c->fb_base, stride, x,
+        n = rfb_encode_hextile(buf + 4, c->fb_base, stride, x,
                                (uint16_t)(y + row), w, this_h, &c->pixfmt);
-        if (sock_write(c, hdr, rfb_write_update_header(hdr, 1)) < 0)
-            return;
-        if (sock_write(c, buf, n) < 0)
-            return;
+        if (first) {
+            rfb_write_update_header(buf, nstrips);
+            if (sock_write(c, buf, 4 + n) < 0)
+                return;
+            first = 0;
+        } else {
+            if (sock_write(c, buf + 4, n) < 0)
+                return;
+        }
         row = (uint16_t)(row + this_h);
     }
 }
@@ -968,8 +1020,8 @@ static int amirfb_handle_mode_switch(struct conn *c, rfb_session *sess)
  * once coalescing has already started). FillRect/CopyRect synthesise
  * directly from the op record -- no pixel data read at all, always
  * exactly one small message; anything else re-encodes from the shadow
- * buffer via amirfb_send_content, which may be one message (Raw) or
- * several (Hextile, batched).
+ * buffer via amirfb_send_content -- one message either way since issue
+ * #75 (Raw always was; Hextile's strips now share one message too).
  *
  * Final defensive bounds check (issue #28): every producer-side push site
  * is now clamped against the active geometry at push time (see
@@ -1895,10 +1947,19 @@ static int serve_connection(int fd)
          * this same iteration and updates it to match any detected switch
          * before this line ever executes, so it can never be newer than
          * what has actually been announced. */
-        tile_hash_scan_chunk(c.fb_base, (size_t)c.width * c.native_bpp,
-                             c.native_bpp, c.width, c.height, g_tile_hashes,
-                             &c.tile_scan_cursor, AMIRFB_TILE_HASH_CHUNK_TILES,
-                             amirfb_tile_changed, NULL);
+        {
+            /* issue #75: adjacent changed tiles merge into spans before
+             * being pushed -- see amirfb_tile_changed/amirfb_tile_span_
+             * flush. Fresh accumulator per chunk call, flushed right
+             * after, so a span never outlives the loop iteration that
+             * built it. */
+            struct amirfb_tile_span span = { 0, 0, 0, 0, 0 };
+            tile_hash_scan_chunk(c.fb_base, (size_t)c.width * c.native_bpp,
+                                 c.native_bpp, c.width, c.height, g_tile_hashes,
+                                 &c.tile_scan_cursor, AMIRFB_TILE_HASH_CHUNK_TILES,
+                                 amirfb_tile_changed, &span);
+            amirfb_tile_span_flush(&span);
+        }
 
         /* issue #30: cursor changes are pushed unsolicited (like the
          * resize announcements, #50), so this is checked every iteration
