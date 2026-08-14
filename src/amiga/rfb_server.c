@@ -169,8 +169,18 @@ static LONG g_dirty_signal_num = -1;   /* AllocSignal() result; -1 = none alloca
  * sole writer, an arbitrary caller task on the other side is the sole
  * reader), so there's no concurrent-writer race to guard against -- only
  * a reader needing an atomic snapshot, which a naturally-aligned ULONG
- * load/store already gives for free on 68020 without any lock. */
+ * load/store already gives for free on 68020 without any lock.
+ *
+ * issue #78: with the write-coalescing send buffer, "shipped" means
+ * FLUSHED to the socket, not merely appended -- so the send paths set
+ * g_amirfb_vsync_bump_pending instead of bumping directly, and the
+ * loop's structural flush point (serve_connection, right before
+ * WaitSelect) bumps the generation once per successful flush that had a
+ * content batch behind it. Same once-per-real-update-cycle rate as
+ * before (batches flush every loop iteration); the counter just never
+ * gets ahead of bytes actually handed to the TCP stack. */
 ULONG g_amirfb_vsync_generation;
+static int g_amirfb_vsync_bump_pending;
 
 void AmirfbServerPushDirty(const dirty_rec *rec)
 {
@@ -357,9 +367,8 @@ struct conn {
                                * tile_hash_scan() call site in this file. */
 };
 
-static int sock_write(void *ctx, const uint8_t *buf, size_t len)
+static int sock_write_raw(struct conn *c, const uint8_t *buf, size_t len)
 {
-    struct conn *c = ctx;
     while (len > 0) {
         long n = send(c->fd, (char *)buf, (long)len, 0);
         if (n <= 0)
@@ -367,6 +376,69 @@ static int sock_write(void *ctx, const uint8_t *buf, size_t len)
         buf += n;
         len -= (size_t)n;
     }
+    return 0;
+}
+
+/* issue #78: write-coalescing layer in front of the socket. Even after
+ * #75's structural batching, every MESSAGE still cost its own send()
+ * call or two -- worst case, amirfb_try_send_update's drain loop sending
+ * up to DIRTY_QUEUE_CAPACITY tiny synthesised FillRect/CopyRect messages
+ * (~20 bytes each) as up to ~2N separate send()s for well under a
+ * kilobyte of payload, on a stack where per-call overhead is comparable
+ * to the bytes moved (see AMIRFB_ROW_BATCH_BYTES's own comment). So:
+ * sock_write (the single choke point every write in this file and every
+ * rfb_session ops.write goes through) now appends to a static buffer,
+ * flushing when full; payloads at/above AMIRFB_SEND_BUF_BYPASS skip the
+ * copy and go straight out after flushing whatever's pending (order
+ * preserved), so bulk data (full-width Raw runs, big Hextile strips) is
+ * never double-copied.
+ *
+ * The one structural flush point is serve_connection's loop, right
+ * before WaitSelect -- every send path in this file returns to that
+ * loop, so nothing can sit buffered while the task blocks. Two more
+ * flushes cover the paths that DON'T reach it: right after
+ * rfb_session_start (its greeting must reach the client before we wait
+ * for the client's reply -- request/response deadlock otherwise) and on
+ * serve_connection's exit path (so a final SecurityResult/error isn't
+ * dropped with the connection). Failure semantics unchanged: a failed
+ * flush fails the sock_write/flush call that triggered it, and the loop
+ * tears the connection down exactly as it did for a failed direct
+ * send() -- never resuming a half-sent stream.
+ *
+ * Static single-buffer state, like every other send buffer here (one
+ * client at a time); reset per connection in serve_connection so a dead
+ * connection's unflushed tail can't leak into the next session. */
+#define AMIRFB_SEND_BUF_LEN    8192
+#define AMIRFB_SEND_BUF_BYPASS 2048
+
+static uint8_t g_send_buf[AMIRFB_SEND_BUF_LEN];
+static size_t g_send_buf_used;
+
+static int amirfb_send_flush(struct conn *c)
+{
+    size_t n = g_send_buf_used;
+
+    g_send_buf_used = 0;
+    if (n == 0)
+        return 0;
+    return sock_write_raw(c, g_send_buf, n);
+}
+
+static int sock_write(void *ctx, const uint8_t *buf, size_t len)
+{
+    struct conn *c = ctx;
+
+    if (len >= AMIRFB_SEND_BUF_BYPASS) {
+        if (amirfb_send_flush(c) < 0)
+            return -1;
+        return sock_write_raw(c, buf, len);
+    }
+    if (g_send_buf_used + len > AMIRFB_SEND_BUF_LEN) {
+        if (amirfb_send_flush(c) < 0)
+            return -1;
+    }
+    memcpy(g_send_buf + g_send_buf_used, buf, len);
+    g_send_buf_used += len;
     return 0;
 }
 
@@ -919,7 +991,7 @@ static void amirfb_send_full_frame(struct conn *c)
     c->showing_splash = 0;
     amirfb_send_content(c, 0, 0, c->width, c->height);
     amirfb_maybe_send_cursor(c);
-    g_amirfb_vsync_generation++;
+    g_amirfb_vsync_bump_pending = 1;
 }
 
 /* Detects and handles an Amiga screen-mode switch happening mid-connection
@@ -1187,7 +1259,7 @@ static void amirfb_try_send_update(struct conn *c)
         /* issue #33: one bump per drained batch, not per rect -- this is a
          * pacing signal for "did a real update cycle just complete", not a
          * count of how many rects it contained. */
-        g_amirfb_vsync_generation++;
+        g_amirfb_vsync_bump_pending = 1;
     }
     c->pending_request = 0;
 }
@@ -1796,11 +1868,19 @@ static int serve_connection(int fd)
      * captured-once-and-kept-consistent discipline as width/height. */
     c.fb_base    = amirfb_snapshot_base(c.width, c.height, c.native_bpp);
     rfb_pixfmt_r5g6b5(&c.pixfmt);
+    /* issue #78: a dead connection's unflushed tail must never leak into
+     * this session's stream. */
+    g_send_buf_used = 0;
     if (rfb_session_start(&sess, &cfg, &ops, &c) < 0) {
         KPrintF((CONST_STRPTR)"amirfb: serve_connection: rfb_session_start failed, fd=%ld\n",
                 (LONG)fd);
         return AMIRFB_CONN_AUTH_NONE;
     }
+    /* issue #78: the greeting rfb_session_start just wrote is buffered --
+     * it must reach the client before we block waiting for the client's
+     * own reply (request/response deadlock otherwise). */
+    if (amirfb_send_flush(&c) < 0)
+        return AMIRFB_CONN_AUTH_NONE;
 
     /* Fresh connection: discard any dirty state accumulated before this
      * client connected (or left over from a previous one, since the
@@ -1845,6 +1925,19 @@ static int serve_connection(int fd)
          * a reasonable idle-wakeup value for this unrelated purpose. */
         tv.tv_secs = 0;
         tv.tv_micro = AMIRFB_TILE_HASH_INTERVAL_US;
+
+        /* issue #78: THE structural flush point -- every send path in
+         * this file returns to this loop, so flushing here (before the
+         * task blocks) guarantees nothing ever sits buffered while we
+         * wait. Also where the vsync generation actually advances: only
+         * once the batch that requested a bump has genuinely been handed
+         * to the TCP stack (see g_amirfb_vsync_generation's comment). */
+        if (amirfb_send_flush(&c) < 0)
+            break;
+        if (g_amirfb_vsync_bump_pending) {
+            g_amirfb_vsync_bump_pending = 0;
+            g_amirfb_vsync_generation++;
+        }
 
         /* Blocks until the socket has data, our dirty signal fires, or the
          * timeout elapses -- the standard bsdsocket idiom for mixing
@@ -1980,6 +2073,10 @@ static int serve_connection(int fd)
      * protocol error, an un-announceable mode switch) lands here -- release
      * anything this connection left held before the caller closes the
      * socket (issue #40). */
+    /* issue #78: best-effort final flush so a buffered SecurityResult/
+     * error message still reaches a client we're about to hang up on --
+     * result deliberately ignored (the connection is ending either way). */
+    (void)amirfb_send_flush(&c);
     amirfb_release_all_held();
     if (sess.auth_failed)
         return AMIRFB_CONN_AUTH_FAILED;
