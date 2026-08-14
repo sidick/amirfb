@@ -96,6 +96,53 @@ static void test_pixfmt_convert(void)
     }
 }
 
+/* issue #66 follow-up: rfb_pixfmt_convert_pixel() caches a per-channel
+ * lookup table keyed on the target format's red/green/blue_max (to avoid
+ * a division per pixel -- see the comment at its definition). This
+ * exercises that cache across repeated format switches to catch a stale-
+ * cache bug that a single-format test (test_pixfmt_convert above) can't:
+ * alternating between two different formats must give each its own
+ * correct answer every time, not whatever the OTHER format's cached
+ * table happens to contain. */
+static void test_pixfmt_convert_cache_across_format_switches(void)
+{
+    rfb_pixfmt a8r8g8b8, rgb555;
+
+    rfb_pixfmt_a8r8g8b8(&a8r8g8b8);
+
+    /* A second true-colour format with DIFFERENT channel maxes (5-bit
+     * channels, not 8-bit) so its lookup table's values genuinely differ
+     * from a8r8g8b8's -- a bug that only clears the cache's "valid" flag
+     * without checking the max fields would still pass a test that only
+     * ever used one non-native format. */
+    memset(&rgb555, 0, sizeof(rgb555));
+    rgb555.bits_per_pixel = 16;
+    rgb555.depth = 15;
+    rgb555.true_colour = 1;
+    rgb555.red_max = 31; rgb555.green_max = 31; rgb555.blue_max = 31;
+    rgb555.red_shift = 10; rgb555.green_shift = 5; rgb555.blue_shift = 0;
+
+    /* Pure red, alternating target format several times: each call must
+     * see ITS OWN format's correct scaled value, never a stale one left
+     * over from the previous call's cache rebuild. */
+    CHECK(rfb_pixfmt_convert_pixel(0xF800, &a8r8g8b8) == (255u << 16));
+    CHECK(rfb_pixfmt_convert_pixel(0xF800, &rgb555)   == (31u << 10));
+    CHECK(rfb_pixfmt_convert_pixel(0xF800, &a8r8g8b8) == (255u << 16));
+    CHECK(rfb_pixfmt_convert_pixel(0xF800, &rgb555)   == (31u << 10));
+
+    /* Same red/green/blue_max as a8r8g8b8 but different shifts (e.g. a
+     * client that wants ABGR instead of ARGB byte order) -- the cache key
+     * deliberately excludes shifts (they're applied fresh every call, not
+     * baked into the cached table), so this must NOT trigger a rebuild
+     * and must still shift correctly. */
+    {
+        rfb_pixfmt abgr = a8r8g8b8;
+        abgr.red_shift = 0; abgr.blue_shift = 16;
+        CHECK(rfb_pixfmt_convert_pixel(0xF800, &a8r8g8b8) == (255u << 16));
+        CHECK(rfb_pixfmt_convert_pixel(0xF800, &abgr)     == (255u << 0));
+    }
+}
+
 static void test_clut_convert(void)
 {
     rfb_pixfmt a8r8g8b8, clut8;
@@ -301,6 +348,7 @@ int main(void)
     test_wire_helpers();
     test_pixfmt_serialise();
     test_pixfmt_convert();
+    test_pixfmt_convert_cache_across_format_switches();
     test_clut_convert();
     test_server_init();
     test_raw_encode();

@@ -86,7 +86,11 @@ from _common import install_card_from_host  # noqa: E402
 CONFIG_PATH = os.path.join(REPO_ROOT, "tests", "copperline", "issue54.local.toml")
 FLAG_PATH = os.path.join(REPO_ROOT, "build", "out", "amipilot-server.flag")
 
-RFB_PORT = 5900
+# issue #66: 5901, not the real 5900 -- see run_copperline_test.py's own
+# comment on this same constant for why (Copperline's --hostsocket-net
+# host bridges the guest's RFB listener onto a real host socket, which
+# can collide with a real VNC/Screen Sharing server already on the host).
+RFB_PORT = 5901
 AMIPILOT_PORT = 1238  # AmiPilotServer's own TCP listener -- see startup.script
 FIXTURE_WINDOW = "GadTools"
 AMIRFB_TILE_HASH_INTERVAL_US = 500_000  # src/amiga/rfb_server.c, issue #10/#54
@@ -260,7 +264,7 @@ def main():
         amip = Amipilot.connect_with_retry("127.0.0.1", AMIPILOT_PORT, deadline_seconds=90)
         print(f"AmiPilotServer: {amip.info.server_version}")
 
-        print("waiting for RFB (5900)...")
+        print(f"waiting for RFB ({RFB_PORT})...")
         capture = RfbCapture("127.0.0.1", RFB_PORT, BOOT_TIMEOUT_S)
         capture.start()
         print("RFB capture started")

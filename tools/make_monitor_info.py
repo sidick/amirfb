@@ -57,6 +57,7 @@ TOOLTYPES = [
     ";FBPIXEL=A8R8G8B8",
     "(PASSWORD=changeme)",   # issue #14: VNC auth; remove parens + edit to enable
     "(MAXMEM=8192)",         # issue #12: board-memory cap in KB
+    "(PORT=5901)",           # issue #66: override the RFB TCP port; default 5900
 ]
 
 

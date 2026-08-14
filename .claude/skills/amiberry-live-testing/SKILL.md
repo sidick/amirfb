@@ -25,6 +25,24 @@ host. Find it in the `.uae` config's `uaehf0=dir,rw,DH0:...` line
 AmigaOS loads libraries once; the new card only takes effect after a
 reboot (step 2).
 
+**One-time per test-guest-disk setup (issue #66): enable the PORT
+ToolType so this session listens on 5901, not the real 5900.**
+amiberry's own bsdsocket emulation bridges the guest's RFB listener
+straight onto a REAL host socket (same as Copperline's
+`--hostsocket-net host`) — a live-test session on the standard port can
+silently collide with an already-running real VNC/Screen Sharing server
+on the host (confirmed live: one such collision ate a test guest's own
+bind() attempts entirely, with no useful error visible on the guest
+side). The monitor icon at `<DH0>/Devs/Monitors/AmiRFBMon.info` ships
+with `(PORT=5901)` present but inactive (parens = disabled, matching
+`PASSWORD`'s own convention); enable it once with:
+```
+python3 tools/patch_tooltype.py <DH0>/Devs/Monitors/AmiRFBMon.info "(PORT=5901)" "PORT=5901"
+```
+After that it's active for every future boot of this same guest disk —
+no need to repeat it per session. `tools/rfb_client.py`'s own default
+port already assumes 5901.
+
 ## 1. Attach the serial capture BEFORE resetting
 
 `KPrintF()` output goes to amiberry's serial-over-TCP port (1234). The
@@ -66,7 +84,7 @@ runtime P96 gate, listen line proves the server process spawned):
 ```
 amirfb: InitCard entry
 amirfb: InitCard: rtg.library version 40
-amirfb: AmirfbServerTask: listening on port 5900
+amirfb: AmirfbServerTask: listening on port 5901
 ```
 
 ## 2. Reboot onto the new card
@@ -74,7 +92,7 @@ amirfb: AmirfbServerTask: listening on port 5900
 `reset_emulation` with `hard: true` (MCP tool). Soft reset is not
 enough to guarantee the card is re-read from disk. `warpboot=true` is
 set in the config, so boot completes in seconds; wait for the
-`listening on port 5900` serial line rather than sleeping a fixed time.
+`listening on port` serial line rather than sleeping a fixed time.
 
 **If a single amiberry process has been through repeated *hard*
 resets, `reset_emulation` can become extremely slow or hang outright**
@@ -109,8 +127,8 @@ mattering.
 
 **The fix: kill the process and do a genuinely fresh launch
 (`launch_and_wait_for_ipc`), not another in-process `reset_emulation`.**
-Confirmed live, repeatedly: a fresh process reaches `listening on port
-5900` in single-digit seconds, versus the same exact build/disk-state
+Confirmed live, repeatedly: a fresh process reaches `listening on port`
+in single-digit seconds, versus the same exact build/disk-state
 taking minutes-to-indefinite on an already-reset process. **When
 comparing boot times or timing anything reset-sensitive (e.g. testing
 whether some on-disk change affects boot speed), use a fresh launch for
@@ -123,7 +141,9 @@ resets of the same process -- kill it and relaunch fresh instead.
 ## 3. Verify over RFB — the host display is NOT the test
 
 amiberry's bsdsocket emulation maps guest sockets onto host sockets, so
-the guest's listener is directly reachable at `127.0.0.1:5900`.
+the guest's listener is directly reachable at `127.0.0.1:5901` (or
+`:5900` if the PORT ToolType above hasn't been enabled on this guest
+disk yet).
 
 **A black emulator window / black `runtime_screenshot_view` is the
 expected success state**, not a failure: when Workbench boots onto our
@@ -139,9 +159,10 @@ GUI-automation tests (clicks, drags, the Intuition menu-hold gesture).
 It requests a 32bpp truecolour pixel format (not the server's native
 16bpp R5G6B5) and converts server-side, so it works regardless of what
 mode is active. **Only one RFB client can be connected at a time** --
-check `lsof -nP -iTCP:5900` before connecting if a real viewer (e.g.
-TigerVNC) might already be attached; a hung connection attempt usually
-means that, not a driver problem.
+check `lsof -nP -iTCP:5901` (or `:5900` on an unpatched guest disk)
+before connecting if a real viewer (e.g. TigerVNC) might already be
+attached; a hung connection attempt usually means that, not a driver
+problem.
 
 ```
 python3 tools/rfb_client.py screenshot out.ppm       # full-frame grab

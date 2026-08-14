@@ -33,7 +33,15 @@ import sys
 import time
 
 DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 5900
+# issue #66: 5901, the live-testing convention, not the real 5900 -- both
+# Copperline's --hostsocket-net host and amiberry's own bsdsocket
+# emulation bridge the guest's RFB listener straight onto a real host
+# socket, so testing on the standard port can collide with an already-
+# running real VNC/Screen Sharing server on the host (confirmed live).
+# Requires the guest's monitor icon (Devs:Monitors/AmiRFBMon) to have an
+# active PORT=5901 ToolType -- see tests/copperline/README.md and the
+# amiberry-live-testing skill. Override with host:port for anything else.
+DEFAULT_PORT = 5901
 
 BUTTON_LEFT = 0x01
 BUTTON_MIDDLE = 0x02

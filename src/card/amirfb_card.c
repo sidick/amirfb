@@ -167,6 +167,10 @@ struct DosLibrary *DOSBase;
  * convenient. */
 char g_amirfb_password[AMIRFB_PASSWORD_MAXLEN + 1];
 
+/* See amirfb_card.h -- same shared-globals discipline as g_amirfb_password
+ * just above. */
+UWORD g_amirfb_rfb_port = AMIRFB_RFB_PORT_DEFAULT;
+
 /* g_modes[0]'s dimensions -- sane default before the card hooks have ever
  * captured a real activation (see amirfb_card.h -- packed, not two
  * separate UWORDs, so every update is a single atomic store). */
@@ -1531,6 +1535,48 @@ static void amirfb_parse_password_tooltype(STRPTR *toolTypes)
     }
 }
 
+/* "PORT=" prefix match + decimal parse (issue #66) -- same self-contained
+ * scan discipline as amirfb_parse_password_tooltype above (no strncmp/
+ * atoi under -nostdlib). Leaves g_amirfb_rfb_port at
+ * AMIRFB_RFB_PORT_DEFAULT if the tooltype is absent, empty, contains a
+ * non-digit, or parses to 0 or >65535 (not a valid TCP port) -- a
+ * malformed override should fall back to the real default, never to a
+ * silently-wrong port number. */
+static void amirfb_parse_port_tooltype(STRPTR *toolTypes)
+{
+    static const char prefix[] = "PORT=";
+    int i;
+
+    g_amirfb_rfb_port = AMIRFB_RFB_PORT_DEFAULT;
+    if (!toolTypes)
+        return;
+
+    for (i = 0; toolTypes[i]; i++) {
+        STRPTR tt = toolTypes[i];
+        int j;
+        ULONG value = 0;
+        int digits = 0;
+
+        for (j = 0; prefix[j]; j++) {
+            if (tt[j] != prefix[j])
+                break;
+        }
+        if (prefix[j] != '\0')
+            continue;   /* this tooltype doesn't start with PORT= */
+
+        for (; tt[j]; j++) {
+            if (tt[j] < '0' || tt[j] > '9' || value > 65535)
+                return;   /* non-digit or overflow -- leave the real default */
+            value = value * 10 + (ULONG)(tt[j] - '0');
+            digits++;
+        }
+        if (digits == 0 || value == 0 || value > 65535)
+            return;
+        g_amirfb_rfb_port = (UWORD)value;
+        return;
+    }
+}
+
 /* ---- InitCard ------------------------------------------------------------
  * a1 = ToolTypes: a NULL-terminated STRPTR array (icon do_ToolTypes format;
  * confirmed against PiccoloSD64.card.asm's DACHACK scan loop). MAXMEM/
@@ -1544,6 +1590,7 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
     int i;
 
     amirfb_parse_password_tooltype(toolTypes);
+    amirfb_parse_port_tooltype(toolTypes);
 
     (void)base;
 

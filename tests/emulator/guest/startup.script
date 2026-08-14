@@ -51,6 +51,16 @@ If EXISTS Source:build/out/diag-screens.flag
   Source:build/screens >Source:build/out/screens.txt
 EndIf
 
+; Opt-in issue #66 repro: open a 1024x600 AutoScroll virtual desktop on
+; the 800x600 mode (DisplayID 0x60001102) and hold it, so the host can
+; reproduce the pointer-past-viewport wedge deterministically -- no
+; ScreenMode Prefs GUI driving needed. Run in the background so boot
+; completes; wait first so Workbench settles before the screen opens.
+If EXISTS Source:build/out/vdesk.flag
+  Wait 15
+  Run >NIL: Source:build/vdesk 60001102 1024 600 >Source:build/out/vdesk.txt
+EndIf
+
 ; Opt-in: start AmiPilotServer's TCP transport for live cross-project
 ; investigations (issue #54) -- only when both the flag file and the
 ; sibling amipilot checkout (mounted as AmiPilot: -- see
@@ -58,7 +68,8 @@ EndIf
 ; won't exist on a plain amirfb-only boot (interactive amiberry
 ; sessions, tests/copperline/copperline.local.toml), so this is doubly
 ; guarded and inert there. TCPPORT chosen to not collide with our own
-; RFB port (5900) or amipilot's own test-suite ports (1236/1237).
+; RFB port (5900 shipped default, 5901 for live-testing -- issue #66) or
+; amipilot's own test-suite ports (1236/1237).
 ;
 ; NOTE (2026-08-11): two independent guest bsdsocket.library listeners
 ; under Copperline's --hostsocket-net host (this one + amirfb's own RFB

@@ -51,7 +51,13 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _common import install_card_from_host  # noqa: E402
 
-RFB_PORT = 5900
+# issue #66: 5901, not the real 5900 -- Copperline's --hostsocket-net host
+# bridges the guest's RFB listener straight onto a real host socket, so
+# running on the standard port can collide with an already-running real
+# VNC/Screen Sharing server on the host (confirmed live). Requires the
+# guest's monitor icon (Devs:Monitors/AmiRFBMon) to have an active
+# PORT=5901 ToolType -- see tests/copperline/README.md's setup step.
+RFB_PORT = 5901
 FB_W, FB_H = 800, 600
 BOOT_TIMEOUT_S = 90
 CONTROL_INFO_TIMEOUT_S = 30

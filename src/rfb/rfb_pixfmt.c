@@ -84,23 +84,61 @@ int rfb_pixfmt_is_r5g6b5(const rfb_pixfmt *pf)
            pf->red_shift == 11 && pf->green_shift == 5 && pf->blue_shift == 0;
 }
 
+/* issue #66 follow-up: this is the hot per-pixel path for every client
+ * that didn't negotiate our native R5G6B5 (full-frame Raw sends, Hextile
+ * tile encoding, cursor conversion) -- live-measured under Copperline at
+ * ~71us/pixel (33.94 real seconds to convert one 800x600 frame), almost
+ * entirely three 32-bit integer divisions per pixel below. 68020's
+ * DIVU.L is tens of cycles versus a handful for an array lookup, and the
+ * three divisors (31/63/31) only ever produce 32/64/32 distinct results
+ * for a GIVEN target format -- which changes rarely (once per
+ * SetPixelFormat message, not per pixel) -- so precompute all 96 possible
+ * per-channel results once per format and reuse them instead of dividing
+ * per pixel. Same arithmetic, same results, just memoised; the cache
+ * check below is a handful of cheap compares against a division that's
+ * two orders of magnitude more expensive, so doing it unconditionally
+ * here (rather than pushing the caching decision onto every caller) is a
+ * clear win even though it runs once per pixel too. */
+static struct {
+    int valid;
+    int true_colour;
+    uint16_t red_max, green_max, blue_max;
+    uint32_t r[32], g[64], b[32];
+} g_pixfmt_lut;
+
+static void rebuild_pixfmt_lut(const rfb_pixfmt *dst)
+{
+    int i;
+    for (i = 0; i < 32; i++)
+        g_pixfmt_lut.r[i] = dst->red_max ? ((uint32_t)i * dst->red_max) / 31 : 0;
+    for (i = 0; i < 64; i++)
+        g_pixfmt_lut.g[i] = dst->green_max ? ((uint32_t)i * dst->green_max) / 63 : 0;
+    for (i = 0; i < 32; i++)
+        g_pixfmt_lut.b[i] = dst->blue_max ? ((uint32_t)i * dst->blue_max) / 31 : 0;
+    g_pixfmt_lut.valid       = 1;
+    g_pixfmt_lut.true_colour = dst->true_colour;
+    g_pixfmt_lut.red_max     = dst->red_max;
+    g_pixfmt_lut.green_max   = dst->green_max;
+    g_pixfmt_lut.blue_max    = dst->blue_max;
+}
+
 uint32_t rfb_pixfmt_convert_pixel(uint16_t src_r5g6b5, const rfb_pixfmt *dst)
 {
     uint32_t r5 = (src_r5g6b5 >> 11) & 0x1Fu;
     uint32_t g6 = (src_r5g6b5 >> 5)  & 0x3Fu;
     uint32_t b5 =  src_r5g6b5        & 0x1Fu;
-    uint32_t r, g, b;
 
     if (!dst->true_colour)
         return 0;
 
-    /* Scale each channel from its native max (31/63/31) to the target's
-     * declared max -- e.g. 5-bit 0..31 -> 8-bit 0..255 is r5*255/31. */
-    r = dst->red_max   ? (r5 * dst->red_max)   / 31 : 0;
-    g = dst->green_max ? (g6 * dst->green_max) / 63 : 0;
-    b = dst->blue_max  ? (b5 * dst->blue_max)  / 31 : 0;
+    if (!g_pixfmt_lut.valid || g_pixfmt_lut.true_colour != dst->true_colour ||
+        g_pixfmt_lut.red_max != dst->red_max || g_pixfmt_lut.green_max != dst->green_max ||
+        g_pixfmt_lut.blue_max != dst->blue_max)
+        rebuild_pixfmt_lut(dst);
 
-    return (r << dst->red_shift) | (g << dst->green_shift) | (b << dst->blue_shift);
+    return (g_pixfmt_lut.r[r5] << dst->red_shift) |
+           (g_pixfmt_lut.g[g6] << dst->green_shift) |
+           (g_pixfmt_lut.b[b5] << dst->blue_shift);
 }
 
 uint32_t rfb_pixfmt_convert_clut_pixel(uint8_t index, const uint8_t clut[][3],

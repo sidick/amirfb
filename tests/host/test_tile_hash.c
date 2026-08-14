@@ -170,6 +170,87 @@ static void test_partial_edge_tile_clamping(void)
     CHECK(cap.w[0] == 8 && cap.h[0] == 8);
 }
 
+/* Chunked scanning over the whole 64x64/2x2-tile framebuffer, one tile at
+ * a time, must visit every tile exactly once per full sweep (same total
+ * coverage as tile_hash_scan()) and then wrap the cursor back to 0. */
+static void test_chunk_covers_all_tiles_then_wraps(void)
+{
+    uint8_t fb[FB_H * FB_STRIDE];
+    uint32_t hashes[4];
+    size_t cursor = 0;
+    size_t i, total_changed = 0;
+
+    for (i = 0; i < sizeof(fb); i++)
+        fb[i] = (uint8_t)(i * 13 + 1);
+    memset(hashes, 0, sizeof(hashes));
+
+    /* 4 tiles total; one chunk call per tile. */
+    for (i = 0; i < 4; i++)
+        total_changed += tile_hash_scan_chunk(fb, FB_STRIDE, FB_W, FB_H,
+                                              hashes, &cursor, 1, NULL, NULL);
+    CHECK(total_changed == 4); /* priming: every tile differs from zeroed baseline */
+    CHECK(cursor == 0);        /* wrapped back after the 4th tile */
+
+    /* A full second sweep over the now-primed hashes finds nothing new. */
+    total_changed = 0;
+    for (i = 0; i < 4; i++)
+        total_changed += tile_hash_scan_chunk(fb, FB_STRIDE, FB_W, FB_H,
+                                              hashes, &cursor, 1, NULL, NULL);
+    CHECK(total_changed == 0);
+    CHECK(cursor == 0);
+}
+
+/* A single chunk call with max_tiles >= the whole grid behaves exactly
+ * like tile_hash_scan() -- this is in fact how tile_hash_scan() is now
+ * implemented, so this doubles as a regression check for that. */
+static void test_large_chunk_equals_full_scan(void)
+{
+    uint8_t fb[FB_H * FB_STRIDE];
+    uint32_t hashes_full[4], hashes_chunked[4];
+    size_t cursor = 0;
+    size_t n_full, n_chunked;
+    size_t i;
+
+    for (i = 0; i < sizeof(fb); i++)
+        fb[i] = (uint8_t)(i * 5 + 2);
+    memset(hashes_full, 0, sizeof(hashes_full));
+    memset(hashes_chunked, 0, sizeof(hashes_chunked));
+
+    n_full = tile_hash_scan(fb, FB_STRIDE, FB_W, FB_H, hashes_full, NULL, NULL);
+    n_chunked = tile_hash_scan_chunk(fb, FB_STRIDE, FB_W, FB_H, hashes_chunked,
+                                     &cursor, 4, NULL, NULL);
+    CHECK(n_full == n_chunked);
+    CHECK(memcmp(hashes_full, hashes_chunked, sizeof(hashes_full)) == 0);
+}
+
+/* A chunk call bigger than the remaining tiles clamps to what's actually
+ * there instead of reading past the grid or looping forever. */
+static void test_chunk_larger_than_remaining_tiles(void)
+{
+    uint8_t fb[FB_H * FB_STRIDE];
+    uint32_t hashes[4];
+    size_t cursor = 0;
+    size_t n;
+
+    memset(fb, 0x99, sizeof(fb));
+    memset(hashes, 0, sizeof(hashes));
+
+    n = tile_hash_scan_chunk(fb, FB_STRIDE, FB_W, FB_H, hashes, &cursor, 100, NULL, NULL);
+    CHECK(n == 4);
+    CHECK(cursor == 0);
+}
+
+/* Zero-size framebuffer (no active mode yet): a no-op, not a crash or an
+ * infinite loop, and the cursor is left exactly as the caller passed it. */
+static void test_chunk_zero_geometry_is_noop(void)
+{
+    uint32_t hashes[1];
+    size_t cursor = 7;
+    size_t n = tile_hash_scan_chunk(NULL, 0, 0, 0, hashes, &cursor, 10, NULL, NULL);
+    CHECK(n == 0);
+    CHECK(cursor == 7);
+}
+
 int main(void)
 {
     test_tile_count_math();
@@ -177,6 +258,10 @@ int main(void)
     test_single_tile_change_detected();
     test_two_tiles_change_both_reported();
     test_partial_edge_tile_clamping();
+    test_chunk_covers_all_tiles_then_wraps();
+    test_large_chunk_equals_full_scan();
+    test_chunk_larger_than_remaining_tiles();
+    test_chunk_zero_geometry_is_noop();
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

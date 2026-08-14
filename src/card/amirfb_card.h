@@ -171,6 +171,24 @@ typedef char amirfb_arena_fits_largest_mode[
 #define AMIRFB_PASSWORD_MAXLEN 32
 extern char g_amirfb_password[AMIRFB_PASSWORD_MAXLEN + 1];
 
+/* RFB TCP port (issue #66), read from the monitor icon's PORT= tooltype
+ * by InitCard; defaults to AMIRFB_RFB_PORT_DEFAULT (the real RFC 6143
+ * port) when absent or invalid -- same "read once at InitCard, shared via
+ * the resident data segment with the RFB server task, no IPC needed"
+ * pattern as g_amirfb_password above. Exists because both Copperline's
+ * --hostsocket-net host and amiberry's own bsdsocket emulation bridge the
+ * guest's listener straight onto a REAL host socket -- a live-test guest
+ * on the standard port can collide with an already-running real VNC/
+ * Screen Sharing server on the host (confirmed live: one silently ate a
+ * Copperline test guest's own bind() attempts). Shipped/real deployments
+ * leave the PORT tooltype at its shown-inactive default and get the
+ * standard port unconditionally; live-testing enables it with a
+ * different value (5901 by convention -- see tests/copperline/README.md
+ * and the amiberry-live-testing skill) instead of needing a separate
+ * build. */
+#define AMIRFB_RFB_PORT_DEFAULT 5900
+extern UWORD g_amirfb_rfb_port;
+
 /* issue #34 (observation 7, expunge/teardown ordering): this library's
  * own name, exported so AmirfbServerTask (rfb_server.c) can OpenLibrary()
  * itself at startup and pin lib_OpenCnt above zero for as long as the

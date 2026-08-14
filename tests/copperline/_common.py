@@ -21,7 +21,17 @@ def install_card_from_host(config_path):
     Safe to skip (prints a note, doesn't raise) if the config has no
     `Workbench` filesys entry -- the guest hook remains a fallback for
     setups that don't have a host-writable Workbench directory (e.g. a
-    real HDF/ADF image instead of a directory-backed one)."""
+    real HDF/ADF image instead of a directory-backed one).
+
+    The RFB port this installs is whatever the guest's own monitor icon
+    (Devs:Monitors/AmiRFBMon) ToolTypes say (PORT=, issue #66) -- the same
+    build works for both the shipped default (5900) and live-testing
+    (conventionally 5901, to avoid colliding with a real VNC/Screen
+    Sharing server already on the host, since Copperline's
+    --hostsocket-net host bridges the guest's listener straight onto a
+    real host socket). See tests/copperline/README.md's setup step for
+    enabling the PORT tooltype on a local test guest disk once."""
+    card_src = os.path.join(REPO_ROOT, "build", "amirfb.card")
     with open(config_path, "rb") as f:
         config = tomllib.load(f)
     workbench_path = next(
@@ -32,7 +42,6 @@ def install_card_from_host(config_path):
               "host-side amirfb.card install, falling back to the guest's own "
               "boot-time Copy hook (see startup.script's own caveat about it)")
         return
-    card_src = os.path.join(REPO_ROOT, "build", "amirfb.card")
     card_dst = os.path.join(workbench_path, "Libs", "Picasso96", "amirfb.card")
     if not os.path.exists(card_src):
         print(f"NOTE: {card_src} not found -- run `make card`/`make card-docker` "

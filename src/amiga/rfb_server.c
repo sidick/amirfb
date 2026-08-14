@@ -69,7 +69,12 @@ struct IntuitionBase *IntuitionBase;
  * keymap into the rawkey+qualifier combo that produces it. */
 struct Library *KeymapBase;
 
-#define AMIRFB_RFB_PORT     5900
+/* The real RFB port is g_amirfb_rfb_port (amirfb_card.h/.c) -- read once
+ * at InitCard from the monitor icon's PORT= tooltype, defaulting to
+ * AMIRFB_RFB_PORT_DEFAULT (5900). See that declaration's comment for why
+ * this is runtime-configurable at all (issue #66: live-testing under
+ * Copperline/amiberry needs a different port to avoid colliding with a
+ * real VNC/Screen Sharing server already on the host). */
 
 /* issue #42: bsdsocket.library open retries INDEFINITELY, not for a fixed
  * budget. A real TCP stack (Roadshow/AmiTCP/Miami) is very often brought
@@ -212,36 +217,40 @@ void AmirfbServerPushDirty(const dirty_rec *rec)
      ((AMIRFB_MAX_HEIGHT + TILE_HASH_TILE_SIZE - 1) / TILE_HASH_TILE_SIZE))
 static uint32_t g_tile_hashes[AMIRFB_TILE_HASH_MAX_TILES];
 
-/* issue #54: the scan used to be gated on "WaitSelect's wakeup was a pure
- * timeout" (nothing else ready), which sounds like it paces the scan to
- * this interval but actually starves it completely under normal client
- * behaviour -- a client keeping an incremental RFB session alive re-sends
- * a FramebufferUpdateRequest immediately after each reply, so the socket
- * has data on nearly every iteration and WaitSelect essentially never
- * returns via the timeout path for as long as the session stays live.
- * Confirmed live: a real Workbench pulldown menu, held open under a
- * continuously-polling client, never got caught for 8+ seconds (16x this
- * interval) -- not delayed, just never scanned at all. The fix pages the
- * scan on real elapsed time instead (serve_connection's last_tile_scan/
- * datestamp_elapsed_ticks below), independent of what woke this
- * particular loop iteration. TICKS_PER_SECOND (dos/dos.h) is always 50;
- * DateStamp() is dos.library-only (no new device open, unlike
- * timer.device/ReadEClock -- consistent with this server already using
- * dos.library elsewhere) and its 20ms tick resolution is well under this
- * 500ms interval. */
+/* WaitSelect's own idle-wakeup timeout (serve_connection, below) -- bounds
+ * how promptly an otherwise-quiet connection notices new dirty data.
+ * Historical note (issue #54, superseded by issue #66): this used to also
+ * pace a periodic FULL tile-hash sweep ("only re-scan every
+ * AMIRFB_TILE_HASH_INTERVAL_US"), gated on real elapsed time rather than
+ * "did this iteration have nothing else to do" specifically because the
+ * latter starved the scan under any client keeping a live incremental
+ * session (socket has data almost every iteration, so the idle-timeout
+ * path rarely fires). That whole elapsed-time gate is gone now -- see the
+ * issue #66 comment at this function's call site in serve_connection's
+ * loop -- because it assumed a full sweep was cheap enough to run inline
+ * once per interval, which turned out to be false by two orders of
+ * magnitude (9+ real seconds, live-measured under Copperline). The scan
+ * itself is now chunked (AMIRFB_TILE_HASH_CHUNK_TILES below) and runs
+ * unconditionally every iteration instead of being time-gated at all. */
 #define AMIRFB_TILE_HASH_INTERVAL_US 500000
-#define AMIRFB_TILE_HASH_INTERVAL_TICKS (AMIRFB_TILE_HASH_INTERVAL_US / (1000000 / TICKS_PER_SECOND))
 
-/* Ticks elapsed from `from` to `to`, both DateStamp()s from the same
- * session (so ds_Days never wraps in a way that matters here). Not a
- * general-purpose date library function -- just enough to compare two
- * nearby samples. */
-static LONG datestamp_elapsed_ticks(const struct DateStamp *from, const struct DateStamp *to)
-{
-    LONG from_ticks = (from->ds_Days * 24L * 60L + from->ds_Minute) * (LONG)TICKS_PER_SECOND + from->ds_Tick;
-    LONG to_ticks = (to->ds_Days * 24L * 60L + to->ds_Minute) * (LONG)TICKS_PER_SECOND + to->ds_Tick;
-    return to_ticks - from_ticks;
-}
+/* issue #66: tiles visited per tile_hash_scan_chunk() call in
+ * serve_connection's loop -- bounds how much of that 9+-second full-sweep
+ * cost (live-measured under Copperline, 800x600, ~19.5ms/tile) any single
+ * loop iteration can be blocked for, so the connection stays responsive
+ * to client bytes and the dirty signal throughout a sweep instead of
+ * stalling for its entire duration. 4 tiles is ~78ms of added latency per
+ * iteration at that measured per-tile cost -- comfortably under any
+ * reasonable client-side timeout and small next to AMIRFB_TILE_HASH_
+ * INTERVAL_US's own 500ms idle-wakeup cadence. A full 800x600 sweep (475
+ * tiles) then completes over ~119 chunks -- seconds to tens of seconds
+ * depending on how often the loop wakes, same total CPU work as before,
+ * just spread out instead of blocking. Not profile-tunable yet (see
+ * TILE_HASH_TILE_SIZE's own note and docs/proposal.md's separate
+ * emulated/real-hardware tuning profiles, issue #16); real hardware or a
+ * faster JIT would finish a sweep fast enough that this constant barely
+ * matters, but a fixed small chunk is safe regardless of host speed. */
+#define AMIRFB_TILE_HASH_CHUNK_TILES 4
 
 static void amirfb_tile_changed(void *ctx, uint16_t x, uint16_t y, uint16_t w, uint16_t h)
 {
@@ -298,6 +307,17 @@ struct conn {
                                * amirfb_handle_mode_switch to catch a
                                * screen switch between two same-geometry
                                * screens (base-only change). */
+    size_t tile_scan_cursor;  /* issue #66: g_tile_hashes is scanned a few
+                               * tiles at a time via tile_hash_scan_chunk()
+                               * every loop iteration rather than all at
+                               * once (a full sweep is CPU-bound, not
+                               * quick -- 9+ seconds live-measured under
+                               * Copperline for 800x600) -- this is where
+                               * that scan is up to. Reset to 0 wherever
+                               * geometry changes underneath it (a stale
+                               * cursor indexes the previous width's tile
+                               * grid), matching every OTHER full/one-off
+                               * tile_hash_scan() call site in this file. */
 };
 
 static int sock_write(void *ctx, const uint8_t *buf, size_t len)
@@ -876,6 +896,10 @@ static int amirfb_handle_mode_switch(struct conn *c, rfb_session *sess)
     dirty_queue_init(&g_dirty_queue);
     tile_hash_scan(new_base, (size_t)new_w * new_bpp,
                    new_w, new_h, g_tile_hashes, NULL, NULL);
+    /* issue #66: the periodic chunked scan's cursor indexes the OLD
+     * width's tile grid -- stale after a geometry change, so restart it
+     * from the top rather than resuming at a now-meaningless position. */
+    c->tile_scan_cursor = 0;
 
     /* A base-only switch (same w/h/bpp) must NOT announce a resize --
      * there's no size change to tell the client about, and RFC 6143 has
@@ -1620,7 +1644,6 @@ static int serve_connection(int fd)
     rfb_session_ops ops;
     uint8_t buf[256];
     long n;
-    struct DateStamp last_tile_scan;  /* issue #54 -- see AMIRFB_TILE_HASH_INTERVAL_TICKS */
     /* Whatever mode is active right now (issue #29) -- read once here,
      * as a single read of the packed geometry (see amirfb_card.h) rather
      * than two separate global reads, and reused for BOTH cfg.width/height
@@ -1697,24 +1720,23 @@ static int serve_connection(int fd)
      * ever called once at server startup, which could race the card
      * hooks' very first mode-activation capture -- doing it
      * per-connection instead means every connection, even the first,
-     * starts from a clean queue. Also re-primes the
-     * tile-hash baseline to the screen's current content: that baseline
-     * frame already covers everything up to this instant, so only
-     * genuinely new changes from here on need a tile-hash-driven resend.
+     * starts from a clean queue.
      *
-     * Reuses init_geom (captured once at function entry) rather than
-     * re-reading g_amirfb_active_geometry here -- keeps this baseline
-     * consistent with cfg.width/height and c.width/height above, not
-     * just internally consistent with itself. */
-    {
-        uint16_t init_w = AMIRFB_GEOMETRY_WIDTH(init_geom);
-        uint16_t init_h = AMIRFB_GEOMETRY_HEIGHT(init_geom);
-
-        dirty_queue_init(&g_dirty_queue);
-        tile_hash_scan(c.fb_base, (size_t)init_w * AMIRFB_GEOMETRY_BPP(init_geom),
-                      init_w, init_h, g_tile_hashes, NULL, NULL);
-        DateStamp(&last_tile_scan);
-    }
+     * issue #66: this used to ALSO synchronously re-prime the whole
+     * tile-hash baseline here (tile_hash_scan() over the entire
+     * framebuffer) before a single byte of this connection's own request
+     * loop could run -- live-measured at 9.26 seconds for 800x600 under
+     * Copperline, which is what actually made every new connection look
+     * hung/refused. Unnecessary: first_update_pending (below) already
+     * forces an unconditional full-frame resend that doesn't consult
+     * g_tile_hashes at all, so nothing here needs the baseline to be
+     * fresh before that first frame goes out. Resetting tile_scan_cursor
+     * to 0 just means the periodic chunked scan in the loop below starts
+     * its next sweep from the top -- the same eventual re-priming, just
+     * spread across many small, non-blocking steps instead of one giant
+     * one, and never gating this connection's own responsiveness on it. */
+    dirty_queue_init(&g_dirty_queue);
+    c.tile_scan_cursor = 0;
 
     for (;;) {
         fd_set readfds;
@@ -1726,17 +1748,11 @@ static int serve_connection(int fd)
         FD_SET(fd, &readfds);
 
         /* This bounds how promptly we react when NEITHER the socket nor
-         * the dirty signal has anything for us -- it is NOT what paces
-         * the tile-hash scan below (issue #54: that used to be the
-         * assumption, and it made the scan starve under any client
-         * keeping a live incremental session, since the socket then has
-         * data almost every iteration and this timeout rarely fires at
-         * all). The scan is paced independently by real elapsed time
-         * (last_tile_scan below), so this value only needs to be "short
-         * enough that an otherwise-idle connection still notices new
-         * dirty data reasonably promptly" -- AMIRFB_TILE_HASH_INTERVAL_US
-         * happens to double as a reasonable value for that too, not
-         * because the two are coupled. */
+         * the dirty signal has anything for us. It is NOT what paces the
+         * tile-hash scan below (issue #54/#66: the scan runs a small,
+         * bounded chunk every single iteration unconditionally, not on a
+         * timer) -- AMIRFB_TILE_HASH_INTERVAL_US just happens to also be
+         * a reasonable idle-wakeup value for this unrelated purpose. */
         tv.tv_secs = 0;
         tv.tv_micro = AMIRFB_TILE_HASH_INTERVAL_US;
 
@@ -1781,7 +1797,7 @@ static int serve_connection(int fd)
             dirty_queue_init(&g_dirty_queue);
             tile_hash_scan(c.fb_base, (size_t)c.width * c.native_bpp,
                           c.width, c.height, g_tile_hashes, NULL, NULL);
-            DateStamp(&last_tile_scan);
+            c.tile_scan_cursor = 0;  /* issue #66: baseline just got fully re-primed */
             amirfb_send_full_frame(&c);   /* board_active -> real content, clears flag */
         }
 
@@ -1793,20 +1809,29 @@ static int serve_connection(int fd)
          * needed since amirfb_try_send_update() runs right below in this
          * same iteration.
          *
-         * Gated on real elapsed time since the last scan (issue #54),
-         * checked every iteration regardless of what woke it -- NOT on
-         * "did neither the socket nor the dirty signal have anything
-         * this iteration", which sounds like it paces the scan to
-         * AMIRFB_TILE_HASH_INTERVAL_US but actually starves it under any
-         * client keeping a live incremental RFB session: such a client
-         * re-sends a FramebufferUpdateRequest immediately after every
-         * reply, so the socket has data on nearly every iteration and
-         * that old condition was almost never true for as long as the
-         * session stayed live. Confirmed live: a real Workbench pulldown
-         * menu, held open under exactly that continuous-polling pattern,
-         * was never caught for 8+ seconds (16x this interval) under the
-         * old gating -- not delayed, just never scanned. DateStamp()'s
-         * 20ms tick resolution is well under this 500ms interval.
+         * issue #66: this used to be gated on real elapsed time (issue
+         * #54: a fixed AMIRFB_TILE_HASH_INTERVAL_US between full sweeps,
+         * checked every iteration regardless of what woke it, replacing
+         * an even older "only if this iteration had nothing else to do"
+         * gate that starved it under a continuously-polling client).
+         * That whole approach assumed a full sweep was quick -- it isn't:
+         * live-measured at 9.26 seconds for 800x600 under Copperline, a
+         * single CPU-bound tile_hash_scan() call that long freezes this
+         * connection's entire request/dirty-signal handling (and, since
+         * this server only ever serves one client at a time, blocks any
+         * new connection from being accepted too) for the whole sweep,
+         * every single time the interval elapsed -- effectively
+         * permanently, for the lifetime of any session. Fixed by
+         * replacing the periodic FULL sweep with a small, bounded chunk
+         * every iteration via tile_hash_scan_chunk() (see
+         * AMIRFB_TILE_HASH_CHUNK_TILES below): total work per full sweep
+         * is unchanged, but it's now spread across many WaitSelect
+         * cycles instead of stalling one of them for the entire sweep,
+         * so this connection (and the listener) stay responsive
+         * throughout. c.tile_scan_cursor tracks progress and is reset to
+         * 0 wherever geometry changes (connect, mode switch, splash
+         * clear) since a stale cursor indexes the previous width's tile
+         * grid.
          *
          * Uses c->width/c->height -- NOT a fresh g_amirfb_active_geometry
          * read -- deliberately, and this one took several rounds to find
@@ -1831,16 +1856,10 @@ static int serve_connection(int fd)
          * this same iteration and updates it to match any detected switch
          * before this line ever executes, so it can never be newer than
          * what has actually been announced. */
-        {
-            struct DateStamp now;
-            DateStamp(&now);
-            if (datestamp_elapsed_ticks(&last_tile_scan, &now) >= AMIRFB_TILE_HASH_INTERVAL_TICKS) {
-                tile_hash_scan(c.fb_base, (size_t)c.width * c.native_bpp,
-                              c.width, c.height, g_tile_hashes,
-                              amirfb_tile_changed, NULL);
-                last_tile_scan = now;
-            }
-        }
+        tile_hash_scan_chunk(c.fb_base, (size_t)c.width * c.native_bpp,
+                             c.width, c.height, g_tile_hashes,
+                             &c.tile_scan_cursor, AMIRFB_TILE_HASH_CHUNK_TILES,
+                             amirfb_tile_changed, NULL);
 
         /* issue #30: cursor changes are pushed unsolicited (like the
          * resize announcements, #50), so this is checked every iteration
@@ -1955,11 +1974,11 @@ void AmirfbServerTask(void)
     memset(&addr, 0, sizeof(addr));
     addr.sin_family      = AF_INET;
     addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port        = htons(AMIRFB_RFB_PORT);
+    addr.sin_port        = htons(g_amirfb_rfb_port);
 
     if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         KPrintF((CONST_STRPTR)"amirfb: AmirfbServerTask: bind() port %ld failed\n",
-                (LONG)AMIRFB_RFB_PORT);
+                (LONG)g_amirfb_rfb_port);
         goto done;
     }
     if (listen(lfd, 1) < 0) {
@@ -1968,7 +1987,7 @@ void AmirfbServerTask(void)
     }
 
     KPrintF((CONST_STRPTR)"amirfb: AmirfbServerTask: listening on port %ld\n",
-            (LONG)AMIRFB_RFB_PORT);
+            (LONG)g_amirfb_rfb_port);
 
     for (;;) {
         int fd;

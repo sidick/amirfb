@@ -44,6 +44,21 @@ default `make test`/CI.
    (this repo checkout, so `Source:build/amirfb.card` is reachable).
 3. Fill in `rom`: a Kickstart 3.2 ROM image (`A1200.47.115.rom` or
    equivalent).
+4. **One-time per guest disk (issue #66): enable the PORT ToolType so the
+   guest listens on 5901, not the real 5900.** Copperline's
+   `--hostsocket-net host` bridges the guest's RFB listener straight onto
+   a REAL host socket, so testing on the standard port can silently
+   collide with an already-running real VNC/Screen Sharing server on the
+   host (confirmed live: one such collision ate a test guest's own
+   bind() attempts entirely, with no useful error on the guest side). The
+   monitor icon at `<Workbench>/Devs/Monitors/AmiRFBMon.info` ships with
+   `(PORT=5901)` present but inactive (parens = disabled); enable it once:
+   ```
+   python3 tools/patch_tooltype.py <Workbench>/Devs/Monitors/AmiRFBMon.info "(PORT=5901)" "PORT=5901"
+   ```
+   Active for every future boot of this guest disk afterward -- both
+   `run_copperline_test.py`/`issue54_menu_delay.py` and
+   `tools/rfb_client.py`'s own default already assume 5901.
 
 ```
 AMIRFB_COPPERLINE_CONFIG=/path/to/copperline.local.toml make test-target

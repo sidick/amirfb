@@ -30,11 +30,15 @@ int main(void)
     for (scr = IntuitionBase->FirstScreen; scr; scr = scr->NextScreen) {
         ULONG modeid = GetVPModeID(&scr->ViewPort);
         count++;
-        printf("Screen %d: \"%s\" %dx%d depth=%d BarHeight=%d DisplayID=%08lx\n",
+        printf("Screen %d: \"%s\" %dx%d depth=%d BarHeight=%d DisplayID=%08lx "
+               "Flags=%04x%s ViewPort=+%d+%d\n",
                count,
                scr->Title ? (const char *)scr->Title : "(no title)",
                scr->Width, scr->Height, scr->RastPort.BitMap->Depth,
-               scr->BarHeight, (unsigned long)modeid);
+               scr->BarHeight, (unsigned long)modeid,
+               (unsigned)(UWORD)scr->Flags,
+               (scr->Flags & AUTOSCROLL) ? " [AUTOSCROLL]" : "",
+               scr->ViewPort.DxOffset, scr->ViewPort.DyOffset);
     }
     UnlockIBase(0);
 
