@@ -51,7 +51,7 @@ DOCKER      ?= docker
 DOCKER_USER := --user "$(shell id -u):$(shell id -g)"
 AMIGA_GCC_IMAGE ?= ghcr.io/sidick/amiga-dev:1
 
-.PHONY: all test card card-docker test-lha version-header clean build test-host test-target lint guide
+.PHONY: all test card card-docker test-lha version-header clean build test-host test-target test-volamos lint guide
 
 all: test
 
@@ -101,6 +101,35 @@ test: | $(BUILD)/.dir
 # tests/copperline/README.md.
 test-target:
 	python3 tests/copperline/run_copperline_test.py
+
+# --- volamos-hosted server test (no emulator/ROM needed) ---
+# Cross-compiles the real RFB server task into a plain CLI harness and runs
+# it under volamos --net=loopback, driven by tools/rfb_client.py. Needs
+# m68k-amigaos-gcc (or `tools/amigacc make test-volamos` to build only) and
+# volamos >= 0.26 on PATH (VOLAMOS=... overrides); skips cleanly if absent.
+# See tests/volamos/README.md.
+VOLAMOS ?= volamos
+VOLAMOS_OBJS := $(addprefix $(BUILD)/volamos/,rfb_server.o server_harness.o \
+	rfb_pixfmt.o rfb_encode.o rfb_session.o dirty_queue.o tile_hash.o \
+	rfb_des.o rfb_splash.o)
+
+$(BUILD)/volamos/%.o: src/amiga/%.c | $(BUILD)/.dir
+	@mkdir -p $(BUILD)/volamos
+	$(M68K_CC) $(M68K_CFLAGS) -c $< -o $@
+$(BUILD)/volamos/server_harness.o: tests/volamos/server_harness.c | $(BUILD)/.dir
+	@mkdir -p $(BUILD)/volamos
+	$(M68K_CC) $(M68K_CFLAGS) -c $< -o $@
+$(BUILD)/volamos/%.o: src/rfb/%.c | $(BUILD)/.dir
+	@mkdir -p $(BUILD)/volamos
+	$(M68K_CC) $(M68K_HOT_CFLAGS) -c $< -o $@
+
+$(BUILD)/volamos/server_harness: $(VOLAMOS_OBJS)
+	$(M68K_CC) -noixemul -mcpu=68020 -o $@ $(VOLAMOS_OBJS) -ldebug
+
+test-volamos: $(BUILD)/volamos/server_harness
+	@if command -v $(VOLAMOS) >/dev/null 2>&1; then \
+		python3 tests/volamos/run_volamos_test.py $< $(VOLAMOS); \
+	else echo "SKIP test-volamos: volamos not on PATH"; fi
 
 # Regenerated unconditionally (no tracked input file -- the git commit can
 # change between builds without anything else changing), so this is a
