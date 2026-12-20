@@ -23,6 +23,13 @@ name: CI
 #
 # run-lint: off. No static/style checks defined for this project yet.
 #
+# volamos-test is also a local job: it runs the real m68k RFB server task
+# under volamos (--net=loopback) against tools/rfb_client.py -- no emulator,
+# ROM or P96, so unlike test-target it CAN run in hosted CI. It doesn't fit
+# the five verbs (test-host is portable host-cc tests; test-target is the
+# Copperline-on-real-OS harness), and the shared workflow has no hook for an
+# extra per-project job. See tests/volamos/README.md.
+#
 # docs-build stays a local job, not folded into build-test.yml: it's a
 # rot-prevention check (strict MkDocs build + AmigaGuide conversion) that
 # doesn't fit any of the five verbs cleanly, and the shared workflow has no
@@ -56,3 +63,21 @@ jobs:
         run: mkdocs build --strict
       - name: AmigaGuide conversion
         run: make guide
+
+  volamos-test:
+    name: Server under volamos
+    runs-on: ubuntu-latest
+    # Same pinned toolchain image build-test.yml uses (m68k-amigaos-gcc).
+    container: ghcr.io/sidick/amiga-dev:1
+    env:
+      # --net=loopback needs >= 0.26.
+      VOLAMOS_VERSION: v0.27.0
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install volamos
+        run: |
+          name=volamos-${VOLAMOS_VERSION}-x86_64-unknown-linux-musl
+          curl -fsSL "https://github.com/sidick/volamos/releases/download/${VOLAMOS_VERSION}/${name}.tar.gz" | tar xz
+          echo "$PWD/${name}" >> "$GITHUB_PATH"
+      - run: volamos --version
+      - run: make test-volamos
