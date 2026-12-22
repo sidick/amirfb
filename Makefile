@@ -151,7 +151,7 @@ card: version-header | $(BUILD)/.dir
 	$(M68K_CC) $(M68K_CFLAGS) -c src/card/amirfb_card.c -o $(BUILD)/amirfb_card.o
 	$(M68K_CC) $(M68K_CFLAGS) -c src/card/libstart.S -o $(BUILD)/libstart.o
 	$(M68K_CC) $(M68K_CFLAGS) -c src/amiga/rfb_server.c -o $(BUILD)/rfb_server.o
-	$(M68K_CC) $(M68K_CFLAGS) -c src/card/libc_compat.c -o $(BUILD)/libc_compat.o
+	$(M68K_CC) $(M68K_CFLAGS) -fno-tree-loop-distribute-patterns -c src/card/libc_compat.c -o $(BUILD)/libc_compat.o
 	$(M68K_CC) $(M68K_HOT_CFLAGS) -c src/rfb/rfb_pixfmt.c -o $(BUILD)/rfb_pixfmt.o
 	$(M68K_CC) $(M68K_HOT_CFLAGS) -c src/rfb/rfb_encode.c -o $(BUILD)/rfb_encode.o
 	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/rfb_session.c -o $(BUILD)/rfb_session.o
@@ -164,6 +164,7 @@ card: version-header | $(BUILD)/.dir
 		$(BUILD)/rfb_pixfmt.o $(BUILD)/rfb_encode.o $(BUILD)/rfb_session.o \
 		$(BUILD)/dirty_queue.o $(BUILD)/tile_hash.o $(BUILD)/rfb_des.o \
 		$(BUILD)/rfb_splash.o $(BUILD)/libc_compat.o -ldebug
+	python3 tools/check_romtag.py $(BUILD)/amirfb.card
 
 # --- Same, via the pinned Docker toolchain (no local install needed) ---
 card-docker:

@@ -1,5 +1,5 @@
 /*
- * libc_compat.c -- memcpy/memset/__divsi3 for the m68k card build only.
+ * libc_compat.c -- memcpy/memset/strlen/__divsi3 for the m68k card build only.
  *
  * amirfb.card links with -nostdlib (it's an Exec AUTOINIT library, not a
  * program with a C runtime), so the handful of libc/libgcc calls the
@@ -12,6 +12,11 @@
  * exactly this. There is no equivalent native "fill memory with a value"
  * primitive in exec.library (MEMF_CLEAR only zeroes at allocation time),
  * so memset stays a plain loop.
+ *
+ * strlen: nothing calls it by name, but GCC 16 can recognise a hand-written
+ * equivalent loop (rfb_splash.c's splash_strlen) and emit a call to it. The
+ * Makefile builds this file with -fno-tree-loop-distribute-patterns so the
+ * same rewrite can't turn memset/strlen here into calls to themselves.
  *
  * __divsi3: debug.lib's kdebug.o (prebuilt, targeting the toolchain's base
  * 68000 multilib) calls this soft-division helper internally for KPrintF's
@@ -58,6 +63,14 @@ void *memset(void *dst, int c, size_t n)
     while (n--)
         *d++ = b;
     return dst;
+}
+
+size_t strlen(const char *s)
+{
+    const char *p = s;
+    while (*p)
+        p++;
+    return (size_t)(p - s);
 }
 
 long __divsi3(long a, long b)
