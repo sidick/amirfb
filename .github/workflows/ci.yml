@@ -50,10 +50,8 @@ jobs:
   ci:
     uses: sidick/amiga-workflows/.github/workflows/build-test.yml@v1
     with:
-      # Pre-release, so pinned by digest. Keep in step with volamos-test
-      # below and tools/amigacc; move all three to :2 once amiga-dev v2.0.0
-      # is out.
-      amiga-dev-image: ghcr.io/sidick/amiga-dev:2.0.0-rc3@sha256:6f1c8077c427c1e79081754d88abe8472459f58de158f4dfda93d2df3ddedc93
+      # Keep in step with volamos-test below and tools/amigacc.
+      amiga-dev-image: ghcr.io/sidick/amiga-dev:2
       run-test-target: false
       run-lint: false
 
@@ -80,7 +78,7 @@ jobs:
       matrix:
         gcc: ['16.2', '6.5.0b']
     # Same image as the ci job above; also provides volamos.
-    container: ghcr.io/sidick/amiga-dev:2.0.0-rc3@sha256:6f1c8077c427c1e79081754d88abe8472459f58de158f4dfda93d2df3ddedc93
+    container: ghcr.io/sidick/amiga-dev:2
     steps:
       - uses: actions/checkout@v7
       - name: Select compiler
