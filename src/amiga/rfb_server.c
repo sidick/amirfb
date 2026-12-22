@@ -2303,7 +2303,11 @@ void AmirfbServerTask(void)
                 (LONG)g_amirfb_rfb_port);
         goto done;
     }
-    if (listen(lfd, 1) < 0) {
+    /* Only one client is served at a time, but the backlog must be more
+     * than 1: a client that reconnects before we've accept()ed its last
+     * connection needs a second slot, and with a backlog of 1 some stacks
+     * (macOS, via Copperline's host sockets) reset it instead of queueing. */
+    if (listen(lfd, 5) < 0) {
         KPrintF((CONST_STRPTR)"amirfb: AmirfbServerTask: listen() failed\n");
         goto done;
     }
