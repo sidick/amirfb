@@ -9,7 +9,7 @@ in hosted CI.
 
 ```
 make test-volamos        # needs m68k-amigaos-gcc and volamos >= 0.26
-tools/amigacc make test-volamos   # build via Docker (the test step then needs volamos on the host PATH)
+tools/amigacc make test-volamos   # the same via Docker; the image includes volamos
 ```
 
 `server_harness.c` stands in for `amirfb_card.c`: it defines the shared

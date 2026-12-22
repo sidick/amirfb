@@ -51,7 +51,8 @@ jobs:
     uses: sidick/amiga-workflows/.github/workflows/build-test.yml@v1
     with:
       # Pre-release, so pinned by digest. Keep in step with volamos-test
-      # below; move both to :2 once amiga-dev v2.0.0 is out.
+      # below and tools/amigacc; move all three to :2 once amiga-dev v2.0.0
+      # is out.
       amiga-dev-image: ghcr.io/sidick/amiga-dev:2.0.0-rc3@sha256:6f1c8077c427c1e79081754d88abe8472459f58de158f4dfda93d2df3ddedc93
       run-test-target: false
       run-lint: false
