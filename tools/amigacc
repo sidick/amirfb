@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the pinned amiga-dev cross toolchain inside Docker, with the repo mounted
+# Run the amiga-dev cross toolchain inside Docker, with the repo mounted
 # at /work. Gives reproducible builds independent of any host-local toolchain.
 #
 # Usage:
@@ -14,7 +14,7 @@
 set -euo pipefail
 
 # Same image CI uses -- keep in step with .github/workflows/ci.yml.
-IMAGE="${AMIGA_GCC_IMAGE:-ghcr.io/sidick/amiga-dev:2.0.0-rc3@sha256:6f1c8077c427c1e79081754d88abe8472459f58de158f4dfda93d2df3ddedc93}"
+IMAGE="${AMIGA_GCC_IMAGE:-ghcr.io/sidick/amiga-dev:2}"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 exec docker run --rm -i \
