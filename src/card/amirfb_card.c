@@ -1050,7 +1050,7 @@ static void AmirfbSetSplitPosition(struct BoardInfo *bi __asm("a0"),
 /* Only meaningful for boards that switch VRAM access mode per format;
  * Phase 1 has exactly one format and one allocation pool to reinit. */
 static void AmirfbReInitMemory(struct BoardInfo *bi __asm("a0"),
-                               RGBFTYPE format __asm("d7"))
+                               RGBFTYPE format __asm("d0"))
 {
     (void)bi; (void)format;
 }
@@ -1990,7 +1990,11 @@ static const ULONG InitTab[4] = {
 
 static const struct Resident ROMTag;   /* self-ref for rt_MatchTag */
 
-static const struct Resident ROMTag = {
+/* "used": nothing references the ROMTag except itself (exec finds it by
+ * scanning the hunk), so GCC 16 discards it at -O2 -- and with it every
+ * static function only it reaches, leaving a card that links cleanly but
+ * can never load. */
+static const struct Resident ROMTag __attribute__((used)) = {
     RTC_MATCHWORD,
     (struct Resident *)&ROMTag,
     (APTR)(&ROMTag + 1),

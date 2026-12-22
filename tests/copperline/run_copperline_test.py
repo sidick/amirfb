@@ -60,6 +60,7 @@ from _common import install_card_from_host  # noqa: E402
 RFB_PORT = 5901
 FB_W, FB_H = 800, 600
 BOOT_TIMEOUT_S = 90
+HANDSHAKE_RETRY_S = 15
 CONTROL_INFO_TIMEOUT_S = 30
 RUN_UNTIL_SECONDS = 300  # emulated seconds; unpaced, so this runs faster than wall-clock
 DEFAULT_COPPERLINE_BIN = "copperline"
@@ -145,6 +146,31 @@ def wait_for_port(host, port, timeout_s):
     raise TimeoutError(f"{host}:{port} never became reachable within {timeout_s}s")
 
 
+def connect_and_handshake(host, port, timeout_s):
+    """wait_for_port's own connect-and-close can still be being torn down
+    by the guest's one-client-at-a-time server when we reconnect, and that
+    next connection then gets reset (confirmed live; never reaches the
+    guest's accept()). Retry only that -- a wrong reply still fails
+    immediately."""
+    deadline = time.time() + timeout_s
+    while True:
+        sock = None
+        try:
+            sock = socket.create_connection((host, port), timeout=10)
+            return sock, handshake(sock)
+        except ConnectionError as e:
+            if sock:
+                sock.close()
+            if time.time() > deadline:
+                raise
+            print(f"NOTE: {e!r} during handshake, retrying")
+            time.sleep(1)
+        except BaseException:
+            if sock:
+                sock.close()
+            raise
+
+
 def main():
     config = os.environ.get("AMIRFB_COPPERLINE_CONFIG")
     if not config:
@@ -197,9 +223,8 @@ def main():
 
         wait_for_port("127.0.0.1", RFB_PORT, BOOT_TIMEOUT_S)
 
-        with socket.create_connection(("127.0.0.1", RFB_PORT), timeout=10) as sock:
-            name = handshake(sock)
-
+        sock, name = connect_and_handshake("127.0.0.1", RFB_PORT, HANDSHAKE_RETRY_S)
+        with sock:
             # Our RFB server starts listening very early (during InitCard,
             # well before Workbench's own LoadWB step actually applies
             # ENVARC:Sys/ScreenMode.prefs later in boot -- see
