@@ -47,10 +47,6 @@ CARD_SRCS := src/card/libstart.S src/card/amirfb_card.c src/amiga/rfb_server.c \
 # amirfb.card is an Exec AUTOINIT library, not a program: no C runtime.
 LIBLDFLAGS := -noixemul -mcpu=68020 -nostartfiles -nostdlib
 
-DOCKER      ?= docker
-DOCKER_USER := --user "$(shell id -u):$(shell id -g)"
-AMIGA_GCC_IMAGE ?= ghcr.io/sidick/amiga-dev:1
-
 .PHONY: all test card card-docker test-lha version-header clean build test-host test-target test-volamos lint guide
 
 all: test
@@ -105,7 +101,7 @@ test-target:
 # --- volamos-hosted server test (no emulator/ROM needed) ---
 # Cross-compiles the real RFB server task into a plain CLI harness and runs
 # it under volamos --net=loopback, driven by tools/rfb_client.py. Needs
-# m68k-amigaos-gcc (or `tools/amigacc make test-volamos` to build only) and
+# m68k-amigaos-gcc (or `tools/amigacc make test-volamos`) and
 # volamos >= 0.26 on PATH (VOLAMOS=... overrides); skips cleanly if absent.
 # See tests/volamos/README.md.
 VOLAMOS ?= volamos
