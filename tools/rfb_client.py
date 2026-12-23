@@ -231,6 +231,37 @@ class Session:
                             for col in range(sw):
                                 self._blit_raw_pixel(tile_x + sx + col, tile_y + sy + row, colour)
 
+    def _decode_copyrect(self, rx, ry, rw, rh):
+        sx, sy = struct.unpack(">HH", self._recv_exact(4))
+        if sx + rw > self.width or sy + rh > self.height:
+            raise RfbProtocolError(
+                f"CopyRect source ({sx},{sy},{rw},{rh}) exceeds desktop "
+                f"size {self.width}x{self.height}")
+        rows = []
+        for row in range(rh):
+            o = ((sy + row) * self.width + sx) * 3
+            rows.append(self.img[o:o + rw * 3])
+        for row in range(rh):
+            o = ((ry + row) * self.width + rx) * 3
+            self.img[o:o + rw * 3] = rows[row]
+
+    def _fill(self, x, y, w, h, px4):
+        for row in range(y, y + h):
+            o = (row * self.width + x) * 3
+            self.img[o:o + w * 3] = px4[0:3] * w
+
+    def _decode_rre_rect(self, rx, ry, rw, rh):
+        n_subrects = struct.unpack(">I", self._recv_exact(4))[0]
+        self._fill(rx, ry, rw, rh, self._recv_exact(4))
+        for _ in range(n_subrects):
+            colour = self._recv_exact(4)
+            sx, sy, sw, sh = struct.unpack(">HHHH", self._recv_exact(8))
+            if sx + sw > rw or sy + sh > rh:
+                raise RfbProtocolError(
+                    f"RRE subrect ({sx},{sy},{sw},{sh}) exceeds rect "
+                    f"({rx},{ry},{rw},{rh})")
+            self._fill(rx + sx, ry + sy, sw, sh, colour)
+
     def _decode_ext_desktop_size(self, status, rw, rh, num_screens):
         body = self._recv_exact(4 + num_screens * 16)
         n_screens = body[0]
@@ -255,7 +286,7 @@ class Session:
     def read_update(self):
         """Reads exactly one FramebufferUpdate message and decodes/validates
         every rect in it. Returns a list of per-rect result dicts (Raw/
-        Hextile rects: {'kind', 'x', 'y', 'w', 'h'}; ExtendedDesktopSize:
+        Hextile/CopyRect/RRE rects: {'kind', 'x', 'y', 'w', 'h'}; ExtendedDesktopSize:
         {'kind': 'resize', 'status', 'old', 'new'}). Raises
         RfbProtocolError on any bounds violation, or plain RuntimeError if
         the message isn't a FramebufferUpdate at all."""
@@ -284,6 +315,12 @@ class Session:
             elif enc == ENC_HEXTILE:
                 self._decode_hextile_rect(rx, ry, rw, rh)
                 results.append({"kind": "hextile", "x": rx, "y": ry, "w": rw, "h": rh})
+            elif enc == ENC_COPYRECT:
+                self._decode_copyrect(rx, ry, rw, rh)
+                results.append({"kind": "copyrect", "x": rx, "y": ry, "w": rw, "h": rh})
+            elif enc == ENC_RRE:
+                self._decode_rre_rect(rx, ry, rw, rh)
+                results.append({"kind": "rre", "x": rx, "y": ry, "w": rw, "h": rh})
             else:
                 raise RuntimeError(f"unexpected encoding {enc} in rect ({rx},{ry},{rw},{rh})")
         return results

@@ -15,12 +15,12 @@
  * confirmed silent) -- proving this is real, not a missing hook.
  *
  * The only way to catch this is the standard VNC answer: periodically
- * re-hash the framebuffer in fixed-size tiles and diff against the
- * previous pass, independent of whatever the render-vector hooks
- * already reported. This module is the portable, host-testable
- * detection logic only -- deciding when to run it (the server's
- * WaitSelect timeout) and what to do with a changed tile (push a
- * DIRTY_OP_GENERIC dirty_rec) is the m68k-side caller's job.
+ * re-hash the framebuffer in fixed-size tiles and compare against the
+ * hash of what the client was last sent. The same table tells the server
+ * whether an area the render-vector hooks reported really needs sending.
+ * This module is the portable, host-testable detection logic only --
+ * deciding when to run it and sending the changed tiles is the m68k-side
+ * caller's job.
  */
 #ifndef AMIRFB_TILE_HASH_H
 #define AMIRFB_TILE_HASH_H
@@ -31,6 +31,10 @@
  * separate emulated/real-hardware tuning profiles, issue #16) -- a single
  * reasonable default for this first pass. */
 #define TILE_HASH_TILE_SIZE 32
+
+/* A hashes[] entry with no recorded content. No tile ever hashes to it,
+ * so the tile's next check always reports a change. */
+#define TILE_HASH_UNKNOWN 0u
 
 /* Number of tiles needed to cover a `width`x`height` framebuffer
  * (rounding up for a partial edge tile) -- size the hashes[] array to
@@ -59,11 +63,9 @@ typedef void (*tile_hash_changed_fn)(void *ctx, uint16_t x, uint16_t y,
  * Pass on_changed == NULL to silently (re-)establish a baseline --
  * hashes[] still gets updated and the changed-tile count still gets
  * returned, just without invoking the callback. Needed once before the
- * first real scan, since a freshly zeroed hashes[] array almost never
- * matches a real framebuffer's tile hashes (the hash seed plus its
- * per-row mixing multiply keep an all-zero tile's hash nonzero), which
- * would otherwise make the very first scan report every tile as
- * "changed" the moment it runs.
+ * first real scan, since a freshly zeroed hashes[] array is all
+ * TILE_HASH_UNKNOWN, which would otherwise make the very first scan
+ * report every tile as "changed" the moment it runs.
  *
  * Never blocks on I/O and never allocates, and since issue #72 the hash
  * is longword-at-a-time shift-add mixing with one multiply per row --
@@ -105,5 +107,18 @@ size_t tile_hash_scan_chunk(const uint8_t *fb, size_t stride, uint8_t bytespp,
                             uint16_t width, uint16_t height,
                             uint32_t *hashes, size_t *cursor, size_t max_tiles,
                             tile_hash_changed_fn on_changed, void *ctx);
+
+/* Same check and callbacks as tile_hash_scan(), for just the tiles a rect
+ * overlaps. The rect must lie inside the framebuffer; an empty one is a
+ * no-op. Tiles are visited in row-major order and callbacks get whole
+ * tiles, not the rect. */
+size_t tile_hash_check_rect(const uint8_t *fb, size_t stride, uint8_t bytespp,
+                            uint16_t width, uint16_t height, uint32_t *hashes,
+                            uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                            tile_hash_changed_fn on_changed, void *ctx);
+
+/* Sets every tile a rect overlaps to TILE_HASH_UNKNOWN. */
+void tile_hash_forget_rect(uint16_t width, uint32_t *hashes,
+                           uint16_t x, uint16_t y, uint16_t w, uint16_t h);
 
 #endif /* AMIRFB_TILE_HASH_H */

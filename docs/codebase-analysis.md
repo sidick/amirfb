@@ -75,7 +75,7 @@ by periodically re-hashing the framebuffer in 32×32 tiles
   bug its own tests caught: once coalescing starts, tail stops advancing,
   so a naive "queue full" check can never fire — hence the area-based
   degrade trigger.
-- **`tile_hash.c`** — FNV-style per-tile hashing with a changed-tile
+- **`tile_hash.c`** — per-tile hashing with a changed-tile
   callback; detection logic only, policy lives in the caller.
 - **`rfb_des.c`** — DES solely for VNC Authentication's
   challenge/response (with RFB's famous bit-reversed key convention).
@@ -125,13 +125,17 @@ unverified (issue #20).
 One process, one client at a time. The main loop is a single
 `WaitSelect()` blocking on: client socket readable, the dirty-queue Exec
 signal, or a 500 ms timeout that paces the tile-hash scan. Update policy:
-first request per connection always gets a full baseline Raw frame;
-afterwards, incremental requests are held pending until something is
-actually dirty, and each drained `dirty_rec` becomes its own rectangle
-(RRE/CopyRect synthesised with no pixel reads at all; GENERIC rects
-Raw-encoded from the shadow buffer with per-client pixel-format
-conversion, batched ~16 KB per `send()` because bsdsocket per-call
-overhead is severe). `TCP_NODELAY` is set per connection.
+the first request per connection, any non-incremental request and any
+palette change get a full frame; other requests are held pending until
+there is something the client doesn't have. The server keeps one hash per
+32×32 tile of what the client was last sent. A drained `dirty_rec` says
+which tiles to check against it, and a chunk of the whole-screen scan runs
+after each batch to find changes no hook saw. Changed tiles are merged
+into horizontal spans and sent as solid RRE, Hextile or Raw from the
+shadow buffer (output is batched per `send()` because bsdsocket per-call
+overhead is severe). Blits go out as CopyRect with no pixel reads, and
+their destination is checked once the queue is quiet, because either end
+may have been drawn on since. `TCP_NODELAY` is set per connection.
 
 Input injection is the most intricate part: pointer events are converted
 to relative `IECLASS_RAWMOUSE` deltas against `IntuitionBase->MouseX/Y`

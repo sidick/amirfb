@@ -1070,11 +1070,10 @@ static APTR AmirfbAllocCardMemAbs(struct BoardInfo *bi __asm("a0"),
  *
  * FillRect/BlitRect still perform the actual operation via their *Default
  * CPU renderer -- we have no real acceleration hardware, so "synthesis"
- * here means recording enough about the op for the RFB server to encode
- * it directly (RRE for a solid fill, CopyRect for a same-surface blit)
- * without ever reading pixels back out of the shadow buffer, per
- * docs/proposal.md ("several RFB encodings can be synthesised directly
- * from P96 operations without ever reading the framebuffer").
+ * here means recording enough about the op for the RFB server to know
+ * where to look, and to send a same-surface blit as a CopyRect (see
+ * docs/proposal.md). A fill's pixels are still checked in the shadow
+ * buffer before anything is sent: something may have drawn over it since.
  *
  * Only pushes a dirty record when the op's RenderInfo->Memory is our one
  * visible framebuffer (bi->MemoryBase) -- Phase 1/2's single-screen

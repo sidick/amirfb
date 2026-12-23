@@ -180,6 +180,16 @@ static int hex_tile_is_solid(const uint8_t *row_ptr, size_t stride,
     return 1;
 }
 
+int rfb_rect_is_solid(const uint8_t *fb, size_t stride,
+                      uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                      int is_clut, uint16_t *colour)
+{
+    size_t bytespp = is_clut ? 1 : 2;
+
+    return hex_tile_is_solid(fb + (size_t)y * stride + (size_t)x * bytespp,
+                             stride, (size_t)w * bytespp, h, is_clut, colour);
+}
+
 /* Emits one subrect per same-colour horizontal run, counting them into
  * *run_count as it goes (issue #74: the wire format's num-subrects byte
  * precedes the subrects, but its POSITION is known before they're
