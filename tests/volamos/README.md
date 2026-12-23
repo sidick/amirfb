@@ -16,13 +16,14 @@ tools/amigacc make test-volamos   # the same via Docker; the image includes vola
 globals the server reads, fills a deterministic 320x200 R5G6B5 framebuffer,
 and spawns a mutator task that flips two regions between colours — one
 announced through `AmirfbServerPushDirty` (the card-hook path), one written
-directly so only the tile-hash scan can find it.
+directly so only the tile-hash scan can find it. The test then repeats with
+an 8-bit CLUT framebuffer, whose palette also changes mid-session.
 
 ## Covers
 
 Real m68k codegen of the server and encoders; bsdsocket accept/recv/send
 and `WaitSelect` with the dirty signal; RFB handshake, ServerInit, Hextile
-full frame (pixel-exact), incremental updates from both change paths.
+full frame (pixel-exact), incremental updates from both change paths, on R5G6B5 and CLUT screens, and a CLUT palette change.
 
 ## Does not cover
 

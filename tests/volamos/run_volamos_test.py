@@ -8,6 +8,7 @@ Picasso96 needed -- see tests/volamos/README.md for what this does and
 doesn't cover.
 
 Usage: run_volamos_test.py <server_harness> [volamos-binary]
+Runs once with an R5G6B5 screen and once with an 8-bit CLUT one.
 Exits 77 (skipped) if volamos isn't available.
 """
 import os
@@ -29,10 +30,19 @@ COLOURS_A = (0xF800, 0x07E0)
 COLOURS_B = (0x001F, 0xFFFF)
 
 
-def rgb(p565):
+def rgb565(p565):
     return (((p565 >> 11) & 31) * 255 // 31,
             ((p565 >> 5) & 63) * 255 // 63,
             (p565 & 31) * 255 // 31)
+
+
+def clut_rgb(blue):
+    """server_harness.c's harness_palette(blue)."""
+    return lambda v: (v & 0xFF, 255 - (v & 0xFF), blue)
+
+
+# Native pixel value -> expected colour, for the screen being tested.
+rgb = rgb565
 
 
 def pattern(x, y):
@@ -45,19 +55,18 @@ def pixel(img, x, y):
 
 
 def region_state(img, origin, colours):
-    """'pattern', 0, 1, 'bad' or 'mixed' for one mutating region."""
+    """'pattern', 0, 1 or 'mixed' for one mutating region. Compared as a
+    whole: on a CLUT screen single pattern pixels can equal a fill colour."""
     rx, ry = origin
-    seen = set()
-    for y in range(ry, ry + REGION_H):
-        for x in range(rx, rx + REGION_W):
-            p = pixel(img, x, y)
-            if p == pattern(x, y):
-                seen.add("pattern")
-            elif p in (rgb(colours[0]), rgb(colours[1])):
-                seen.add(0 if p == rgb(colours[0]) else 1)
-            else:
-                seen.add("bad")
-    return seen.pop() if len(seen) == 1 else "mixed"
+    coords = [(x, y) for y in range(ry, ry + REGION_H)
+              for x in range(rx, rx + REGION_W)]
+    seen = [pixel(img, x, y) for x, y in coords]
+    for state in (0, 1):
+        if all(p == rgb(colours[state]) for p in seen):
+            return state
+    if seen == [pattern(x, y) for x, y in coords]:
+        return "pattern"
+    return "mixed"
 
 
 def stray_pixels(img):
@@ -94,16 +103,15 @@ def connect_when_up(port, proc, timeout=30):
     return None
 
 
-def main():
-    harness = sys.argv[1]
-    volamos = sys.argv[2] if len(sys.argv) > 2 else shutil.which("volamos")
-    if not volamos:
-        print("SKIP: volamos not found")
-        return 77
+def run(volamos, harness, clut):
+    global rgb
+    rgb = clut_rgb(0) if clut else rgb565
+    print("8-bit CLUT screen:" if clut else "R5G6B5 screen:")
 
     port = free_port()
     proc = subprocess.Popen(
-        [volamos, "--cpu", "68020", "--net=loopback", harness, str(port)],
+        [volamos, "--cpu", "68020", "--net=loopback", harness, str(port)]
+        + (["clut"] if clut else []),
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     failures = []
     try:
@@ -119,12 +127,17 @@ def main():
 
             # 1. Baseline: one full non-incremental frame, pixel-exact.
             s.request_update(incremental=False)
-            s.read_update()
+            baseline = s.read_update()
             mism = sum(1 for y in range(H) for x in range(W)
                        if pixel(s.img, x, y) != pattern(x, y))
             print(f"baseline frame: {mism} mismatched pixels")
             if mism:
                 failures.append(f"baseline frame has {mism} mismatched pixels")
+
+            if any(r["kind"] != "hextile" for r in baseline):
+                failures.append(f"baseline not sent as Hextile: {baseline}")
+            if clut:
+                rgb = clut_rgb(255)  # the mutator switches palette next
 
             # 2. Both mutating regions must arrive through incremental
             # updates: A via the hook (dirty-queue) path, B via the
@@ -169,6 +182,15 @@ def main():
         return 1
     print("PASS")
     return 0
+
+
+def main():
+    harness = sys.argv[1]
+    volamos = sys.argv[2] if len(sys.argv) > 2 else shutil.which("volamos")
+    if not volamos:
+        print("SKIP: volamos not found")
+        return 77
+    return run(volamos, harness, clut=False) | run(volamos, harness, clut=True)
 
 
 if __name__ == "__main__":
