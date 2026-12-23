@@ -66,7 +66,7 @@ typedef void (*tile_hash_changed_fn)(void *ctx, uint16_t x, uint16_t y,
  * "changed" the moment it runs.
  *
  * Never blocks on I/O and never allocates, and since issue #72 the hash
- * is longword-at-a-time rotate-xor with one mixing multiply per row --
+ * is longword-at-a-time shift-add mixing with one multiply per row --
  * roughly an order of magnitude-plus cheaper than the original
  * byte-at-a-time FNV-1a (whose per-byte 32-bit multiply was ~19.5ms per
  * tile / 9.26s per full 800x600 sweep, live-measured under Copperline,

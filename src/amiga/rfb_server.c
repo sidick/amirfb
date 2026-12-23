@@ -254,7 +254,7 @@ static uint32_t g_tile_hashes[AMIRFB_TILE_HASH_MAX_TILES];
  * Raised 4 -> 32 with issue #72's hash rework: the original constant was
  * sized against byte-at-a-time FNV-1a's live-measured ~19.5ms/tile
  * (4 tiles ~= 78ms/iteration under Copperline); the reworked hash
- * (longword rotate-xor, one multiply per row -- see tile_hash.c) cuts
+ * (longword shift-add, one multiply per row -- see tile_hash.c) cuts
  * per-tile cost by well over an order of magnitude, so 32 tiles fits
  * comfortably inside the same per-iteration latency budget while a full
  * 800x600 sweep (475 tiles) completes in ~15 chunks instead of ~119 --

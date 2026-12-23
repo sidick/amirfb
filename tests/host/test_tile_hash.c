@@ -312,6 +312,41 @@ static void test_unaligned_and_tail_bytes(void)
     CHECK(n == 0);
 }
 
+/* A tile that goes from one flat colour to another must always be
+ * noticed. The first longword hash (issue #72) only rotated by 5 and
+ * xored: over the 16 longwords of an R5G6B5 row that visits every bit
+ * offset once, so a flat row cancelled itself out and all 65536 solid
+ * tiles shared two hash values. Each colour is checked
+ * against the previous one, the comparison the scan really makes. */
+static void test_solid_colour_changes_detected(void)
+{
+    static uint8_t fb[32 * 32 * 2];
+    uint32_t hashes[1] = { 0 };
+    uint32_t c;
+    size_t i;
+    int missed = 0;
+
+    tile_hash_scan(fb, 64, 2, 32, 32, hashes, NULL, NULL);
+    for (c = 1; c < 65536; c++) {
+        for (i = 0; i < sizeof(fb); i += 2) {
+            fb[i] = (uint8_t)(c >> 8);
+            fb[i + 1] = (uint8_t)c;
+        }
+        missed += tile_hash_scan(fb, 64, 2, 32, 32, hashes, NULL, NULL) != 1;
+    }
+    CHECK(missed == 0);
+
+    /* Same for every pen of a CLUT tile. */
+    memset(fb, 0, sizeof(fb));
+    tile_hash_scan(fb, 32, 1, 32, 32, hashes, NULL, NULL);
+    missed = 0;
+    for (c = 1; c < 256; c++) {
+        memset(fb, (int)c, sizeof(fb));
+        missed += tile_hash_scan(fb, 32, 1, 32, 32, hashes, NULL, NULL) != 1;
+    }
+    CHECK(missed == 0);
+}
+
 int main(void)
 {
     test_tile_count_math();
@@ -325,6 +360,7 @@ int main(void)
     test_chunk_zero_geometry_is_noop();
     test_clut_bytespp_right_half_change();
     test_unaligned_and_tail_bytes();
+    test_solid_colour_changes_detected();
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

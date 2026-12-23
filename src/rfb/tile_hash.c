@@ -23,14 +23,26 @@ uint16_t tile_hash_tiles_down(uint16_t height)
     return (uint16_t)((height + TILE_HASH_TILE_SIZE - 1) / TILE_HASH_TILE_SIZE);
 }
 
-/* Rotate-xor over longwords within each row, one mixing multiply per row
- * (issue #72): ~4 bytes per cheap shift/or/xor step instead of one
- * multiply per byte. The per-row multiply is what provides cross-row
- * mixing -- without it, two identical-delta changes 32 longwords apart
- * would cancel in the plain rotate-xor (rotate-by-5 has period 32);
- * with it, every row's contribution is scrambled before the next row
- * folds in, closing that window for a total of tile-height multiplies
- * per tile (32) instead of tile-bytes (2048).
+/* Folds one longword (or tail byte) into the hash with shifts and adds
+ * only: a mulu.l alone is ~44 cycles on a 68030, more than all of this.
+ * The multiply-by-33 (h += h << 5) carries low bits up and the right
+ * shift brings high bits back down, so each input bit reaches the whole
+ * word within a few longwords.
+ *
+ * This replaced a plain rotate-by-5-and-xor, which had a blind spot: a
+ * flat R5G6B5 row is one repeated 16-bit pattern, and 16 rotations by 5
+ * visit every bit offset once, so the row xored itself away. All 65536
+ * solid tiles shared two hash values, and a CPU write that turned one
+ * flat colour into another could go unnoticed for good. */
+#define TILE_HASH_MIX(h, v) do { \
+    (h) ^= (v); \
+    (h) += (h) << 5; \
+    (h) ^= (h) >> 7; \
+} while (0)
+
+/* TILE_HASH_MIX over longwords within each row, plus one mixing multiply
+ * per row (issue #72): cheap shift/add steps per 4 bytes instead of one
+ * multiply per byte.
  *
  * The longword fast path engages per row when the row happens to start
  * 4-byte aligned -- true for every shipped mode (arena base is
@@ -56,13 +68,12 @@ static uint32_t hash_tile(const uint8_t *fb, size_t stride,
 
         if (((uintptr_t)p & 3u) == 0) {
             const uint32_t *p32 = (const uint32_t *)(const void *)p;
-            for (; n >= 4; n -= 4) {
-                hval = ((hval << 5) | (hval >> 27)) ^ *p32++;
-            }
+            for (; n >= 4; n -= 4)
+                TILE_HASH_MIX(hval, *p32++);
             p = (const uint8_t *)p32;
         }
         for (; n > 0; n--)
-            hval = ((hval << 5) | (hval >> 27)) ^ *p++;
+            TILE_HASH_MIX(hval, *p++);
 
         hval *= TILE_HASH_PRIME;
         row += stride;
