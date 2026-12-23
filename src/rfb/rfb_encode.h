@@ -91,10 +91,11 @@ size_t rfb_encode_cursor(uint8_t *out, uint16_t hotspot_x, uint16_t hotspot_y,
  *     are the one foreground colour).
  *   - >2 colours: BackgroundSpecified + AnySubrects + SubrectsColoured,
  *     one subrect per run, each carrying its own colour.
- * Never Raw: a 16x16 tile is at most 256 pixels, and the tile's own
- * top-left pixel always counts as background by definition, so at most
- * 255 pixels can be non-background -- exactly the subrect-count field's
- * one-byte range. There is no tile shape that could ever need it.
+ *   - Raw: when the subrects would take more bytes than the pixels
+ *     themselves (photos, dithering, dense text at a low client bpp).
+ * The subrect count always fits its byte: a 16x16 tile is at most 256
+ * pixels, and the tile's own top-left pixel always counts as background by
+ * definition, so at most 255 pixels can be non-background.
  *
  * Deliberately NOT stateful across tiles (always resends background/
  * foreground even unchanged from the previous tile, per spec's own
@@ -116,10 +117,11 @@ size_t rfb_encode_cursor(uint8_t *out, uint16_t hotspot_x, uint16_t hotspot_y,
  * Solid tiles, the bulk of a typical desktop, skip even that: a longword
  * compare over the tile finds them before any snapshot is taken.
  *
- * Per-tile worst case is the >2-colour/255-runs path:
- * 2 + bytespp(dst) + 255*(bytespp(dst)+2) bytes. Caller sizes `out` for
- * header + tiles_across*tiles_down times that. Returns total bytes
- * written. */
+ * No tile comes out longer than its Raw form, 1 + tile_w*tile_h*bytespp(dst)
+ * bytes, but `out` needs more room than that: subrects are written there
+ * before they turn out to be too long. Caller sizes it for header +
+ * tiles_across*tiles_down * (2 + bytespp(dst) + 255*(bytespp(dst)+2)), the
+ * >2-colour/255-runs case. Returns total bytes written. */
 #define RFB_HEXTILE_TILE_SIZE 16
 
 size_t rfb_encode_hextile(uint8_t *out, const uint8_t *fb, size_t stride,
