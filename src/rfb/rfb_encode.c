@@ -118,11 +118,12 @@ size_t rfb_encode_cursor(uint8_t *out, uint16_t hotspot_x, uint16_t hotspot_y,
 
 /* Packs one source pixel into dst's wire format: through `lut` for a CLUT
  * source (px is a pen index; see rfb_pixfmt_build_clut_lut), or straight
- * from native R5G6B5 when lut is NULL. Returns the bytes written. */
+ * from native R5G6B5 when lut is NULL (hex_encode_rect has called
+ * rfb_pixfmt_prepare(dst)). Returns the bytes written. */
 static size_t hex_put_colour(uint8_t *out, uint16_t px, const rfb_pixfmt *dst,
                              const uint32_t *lut)
 {
-    uint32_t v = lut ? lut[px] : rfb_pixfmt_convert_pixel(px, dst);
+    uint32_t v = lut ? lut[px] : rfb_pixfmt_convert_prepared(px);
 
     rfb_pixfmt_pack_pixel(v, dst, out);
     return rfb_pixfmt_bytespp(dst);
@@ -405,6 +406,9 @@ static size_t hex_encode_rect(uint8_t *out, const uint8_t *fb, size_t stride,
     uint16_t tiles_x = (uint16_t)((w + RFB_HEXTILE_TILE_SIZE - 1) / RFB_HEXTILE_TILE_SIZE);
     uint16_t tiles_y = (uint16_t)((h + RFB_HEXTILE_TILE_SIZE - 1) / RFB_HEXTILE_TILE_SIZE);
     uint16_t ty, tx;
+
+    if (!lut)
+        rfb_pixfmt_prepare(dst);
 
     for (ty = 0; ty < tiles_y; ty++) {
         uint16_t tile_y = (uint16_t)(y + ty * RFB_HEXTILE_TILE_SIZE);
