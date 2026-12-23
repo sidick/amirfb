@@ -390,6 +390,122 @@ static void test_pixfmt_conversion(void)
     CHECK(rfb_get_u32(out + RFB_RECT_HEADER_LEN + 1) == expect);
 }
 
+/* The longword solid-tile check must notice a single odd pixel wherever it
+ * sits in the tile, at any tile width, and round-trip the result. */
+static void test_solid_check_sees_every_pixel(void)
+{
+    static const uint16_t widths[] = { 16, 14, 7, 2, 1 };
+    uint8_t fb[16 * 16 * 2];
+    size_t i;
+
+    for (i = 0; i < sizeof(widths) / sizeof(widths[0]); i++) {
+        uint16_t w = widths[i];
+        uint16_t x, y, px, py;
+
+        for (py = 0; py < 16; py++)
+            for (px = 0; px < w; px++) {
+                for (y = 0; y < 16; y++)
+                    for (x = 0; x < w; x++)
+                        set_px(fb, (size_t)w * 2, x, y, 0x1234);
+                set_px(fb, (size_t)w * 2, px, py, 0x1235);
+                check_roundtrip(fb, w, 16, "one-odd-pixel");
+            }
+    }
+}
+
+/* Encodes the w*h rect at (x,y) of a CLUT framebuffer and checks the decoded
+ * result against the palette. Every pen maps to a distinct r5g6b5 value, so
+ * a mixed-up pen can't pass by luck. Returns the encoded size. */
+static size_t check_clut_roundtrip(const uint8_t *fb, size_t stride,
+                                   uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                                   const char *label)
+{
+    uint8_t clut[256][3];
+    uint32_t lut[256];
+    rfb_pixfmt native;
+    size_t tiles = (size_t)((w + 15) / 16) * ((h + 15) / 16);
+    size_t cap = RFB_RECT_HEADER_LEN + tiles * (2 + 2 + 255 * (2 + 2));
+    uint8_t *out = malloc(cap);
+    uint16_t *decoded = malloc((size_t)w * h * sizeof(uint16_t));
+    size_t n, consumed;
+    uint16_t row, col;
+    int i, mismatches = 0;
+
+    for (i = 0; i < 256; i++) {
+        clut[i][0] = (uint8_t)(i & 0xF8);
+        clut[i][1] = (uint8_t)((i & 0x07) << 5);
+        clut[i][2] = (uint8_t)(0xFF - (i & 0xF8));
+    }
+    rfb_pixfmt_r5g6b5(&native);
+    rfb_pixfmt_build_clut_lut((const uint8_t (*)[3])clut, &native, lut);
+
+    n = rfb_encode_hextile_clut(out, fb, stride, x, y, w, h, &native, lut);
+    CHECK(n <= cap);
+    CHECK(rfb_get_u16(out + 0) == x && rfb_get_u16(out + 2) == y);
+    CHECK(rfb_get_u16(out + 4) == w && rfb_get_u16(out + 6) == h);
+    CHECK((int32_t)rfb_get_u32(out + 8) == RFB_ENC_HEXTILE);
+
+    consumed = decode_hextile_native(out + RFB_RECT_HEADER_LEN, w, h, decoded);
+    CHECK(RFB_RECT_HEADER_LEN + consumed == n);
+
+    for (row = 0; row < h; row++)
+        for (col = 0; col < w; col++)
+            if (decoded[row * w + col] != lut[fb[(y + row) * stride + x + col]])
+                mismatches++;
+    if (mismatches)
+        fprintf(stderr, "%s: %d pixel mismatch(es)\n", label, mismatches);
+    CHECK(mismatches == 0);
+
+    free(decoded);
+    free(out);
+    return n;
+}
+
+static void test_clut_tiles(void)
+{
+    uint8_t fb[16 * 16];
+    int i;
+
+    memset(fb, 0xA5, sizeof(fb));
+    CHECK(check_clut_roundtrip(fb, 16, 0, 0, 16, 16, "clut-solid") ==
+          RFB_RECT_HEADER_LEN + 1 + 2);
+
+    /* 16 rows of one 8-pixel run. */
+    for (i = 0; i < 256; i++)
+        fb[i] = (uint8_t)((i & 15) < 8 ? 0 : 255);
+    CHECK(check_clut_roundtrip(fb, 16, 0, 0, 16, 16, "clut-two-colour") ==
+          RFB_RECT_HEADER_LEN + 1 + 2 + 2 + 1 + 16 * 2);
+
+    /* Every pen once: the 255-run worst case. */
+    for (i = 0; i < 256; i++)
+        fb[i] = (uint8_t)i;
+    CHECK(check_clut_roundtrip(fb, 16, 0, 0, 16, 16, "clut-worst-case") ==
+          RFB_RECT_HEADER_LEN + 1 + 2 + 1 + 255 * (2 + 2));
+
+    for (i = 0; i < 256; i++) {
+        memset(fb, 7, sizeof(fb));
+        fb[i] = 6;
+        check_clut_roundtrip(fb, 16, 0, 0, 16, 16, "clut-one-odd-pixel");
+    }
+}
+
+static void test_clut_sub_rects(void)
+{
+    /* Odd origins and sizes inside a larger framebuffer: covers unaligned
+     * tile starts and every partial tile width. */
+    enum { W = 80, H = 40 };
+    static uint8_t fb[W * H];
+    uint16_t x, y, w;
+
+    for (y = 0; y < H; y++)
+        for (x = 0; x < W; x++)
+            fb[y * W + x] = (uint8_t)(x > 30 && x < 60 && y > 9 ? 3 + (x * y) % 5 : 1);
+
+    for (x = 0; x < 4; x++)
+        for (w = 1; w <= 70; w++)
+            check_clut_roundtrip(fb, W, x, 3, w, 35, "clut-sub-rect");
+}
+
 int main(void)
 {
     test_solid_tile();
@@ -400,6 +516,9 @@ int main(void)
     test_edge_clamping();
     test_full_screen_mixed();
     test_pixfmt_conversion();
+    test_solid_check_sees_every_pixel();
+    test_clut_tiles();
+    test_clut_sub_rects();
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

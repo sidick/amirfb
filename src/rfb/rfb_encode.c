@@ -119,6 +119,67 @@ size_t rfb_encode_cursor(uint8_t *out, uint16_t hotspot_x, uint16_t hotspot_y,
 #define RFB_HEXTILE_ANY_SUBRECTS      0x08
 #define RFB_HEXTILE_SUBRECTS_COLOURED 0x10
 
+/* Packs one source pixel into dst's wire format: through `lut` for a CLUT
+ * source (px is a pen index; see rfb_pixfmt_build_clut_lut), or straight
+ * from native R5G6B5 when lut is NULL. Returns the bytes written. */
+static size_t hex_put_colour(uint8_t *out, uint16_t px, const rfb_pixfmt *dst,
+                             const uint32_t *lut)
+{
+    uint32_t v = lut ? lut[px] : rfb_pixfmt_convert_pixel(px, dst);
+
+    rfb_pixfmt_pack_pixel(v, dst, out);
+    return rfb_pixfmt_bytespp(dst);
+}
+
+/* True if every pixel of the tile is the same colour, stored in *colour.
+ * Desktops are mostly flat, so hex_encode_tile asks this before paying
+ * for its per-pixel snapshot: a longword compare covers 2 (R5G6B5) or 4
+ * (CLUT) pixels at once, and a tile with any detail usually drops out
+ * within a row or two.
+ *
+ * Reads the live framebuffer, but doesn't weaken the frozen-snapshot
+ * guarantee described at hex_encode_tile: "solid" means every word read
+ * matched the one colour returned, and nothing else about the tile is
+ * used. A concurrent write just makes a compare fail, and the tile takes
+ * the snapshot path.
+ *
+ * Returns 0 (not known to be solid) for the odd-width edge tiles whose
+ * rows aren't whole longwords. */
+static int hex_tile_is_solid(const uint8_t *row_ptr, size_t stride,
+                             size_t row_bytes, uint16_t th, int is_clut,
+                             uint16_t *colour)
+{
+    uint32_t pattern;
+    uint16_t row;
+
+    if (row_bytes & 3)
+        return 0;
+
+    if (is_clut) {
+        pattern = row_ptr[0];
+        pattern |= pattern << 8;
+        *colour = row_ptr[0];
+    } else {
+        pattern = rfb_get_u16(row_ptr);
+        *colour = (uint16_t)pattern;
+    }
+    pattern |= pattern << 16;
+
+    for (row = 0; row < th; row++) {
+        const uint8_t *p = row_ptr;
+        const uint8_t *end = row_ptr + row_bytes;
+
+        uint32_t diff = 0;
+
+        for (; p != end; p += 4)
+            diff |= rfb_get_u32(p) ^ pattern;
+        if (diff)
+            return 0;
+        row_ptr += stride;
+    }
+    return 1;
+}
+
 /* Emits one subrect per same-colour horizontal run, counting them into
  * *run_count as it goes (issue #74: the wire format's num-subrects byte
  * precedes the subrects, but its POSITION is known before they're
@@ -134,11 +195,10 @@ size_t rfb_encode_cursor(uint8_t *out, uint16_t hotspot_x, uint16_t hotspot_y,
  * per row (the tile's own width, not the framebuffer's stride). */
 static size_t hex_emit_runs(uint8_t *out, const uint16_t *snap, uint16_t tw, uint16_t th,
                             uint16_t bg, int coloured, const rfb_pixfmt *dst,
-                            size_t *run_count)
+                            const uint32_t *lut, size_t *run_count)
 {
     size_t n = 0;
     size_t count = 0;
-    size_t bytespp = rfb_pixfmt_bytespp(dst);
     uint16_t row;
 
     for (row = 0; row < th; row++) {
@@ -159,10 +219,8 @@ static size_t hex_emit_runs(uint8_t *out, const uint16_t *snap, uint16_t tw, uin
                 col++;
             run_len = (uint16_t)(col - run_start);
 
-            if (coloured) {
-                rfb_pixfmt_pack_pixel(rfb_pixfmt_convert_pixel(run_colour, dst), dst, out + n);
-                n += bytespp;
-            }
+            if (coloured)
+                n += hex_put_colour(out + n, run_colour, dst, lut);
             out[n++] = (uint8_t)((run_start << 4) | row);
             out[n++] = (uint8_t)((run_len - 1) << 4);
             count++;
@@ -205,25 +263,43 @@ static size_t hex_emit_runs(uint8_t *out, const uint16_t *snap, uint16_t tw, uin
  * `bg` and the emitted pixels come from the same frozen view. Content
  * can still tear relative to the moment the caller decided this tile
  * needed re-sending at all -- that's an already-accepted, self-healing
- * staleness (the next scan catches up), not a protocol violation. */
+ * staleness (the next scan catches up), not a protocol violation.
+ *
+ * `lut` is NULL for an R5G6B5 source. Otherwise the source is 1-byte CLUT
+ * pens, widened into the same uint16_t snapshot so that classification
+ * and run emission are shared; two pens showing the same colour stay two
+ * runs, which is merely less compact. */
 static size_t hex_encode_tile(uint8_t *out, const uint8_t *fb, size_t stride,
                               uint16_t tx, uint16_t ty, uint16_t tw, uint16_t th,
-                              const rfb_pixfmt *dst)
+                              const rfb_pixfmt *dst, const uint32_t *lut)
 {
     static uint16_t snapshot[RFB_HEXTILE_TILE_SIZE * RFB_HEXTILE_TILE_SIZE];
     uint16_t bg;
     int solid = 1, two_colour = 1, have_second = 0;
     uint16_t second = 0;
     uint16_t row, col;
-    size_t bytespp = rfb_pixfmt_bytespp(dst);
+    size_t src_bytespp = lut ? 1 : 2;
+    const uint8_t *fb_row = fb + (size_t)ty * stride + (size_t)tx * src_bytespp;
     size_t n = 0;
     size_t run_count;
 
+    if (hex_tile_is_solid(fb_row, stride, (size_t)tw * src_bytespp, th,
+                          lut != NULL, &bg)) {
+        out[n++] = RFB_HEXTILE_BACKGROUND_SPEC;
+        n += hex_put_colour(out + n, bg, dst, lut);
+        return n;
+    }
+
     for (row = 0; row < th; row++) {
-        const uint8_t *fb_row = fb + (size_t)(ty + row) * stride + (size_t)tx * 2;
         uint16_t *snap_row = snapshot + (size_t)row * tw;
-        for (col = 0; col < tw; col++)
-            snap_row[col] = rfb_get_u16(fb_row + (size_t)col * 2);
+        if (lut) {
+            for (col = 0; col < tw; col++)
+                snap_row[col] = fb_row[col];
+        } else {
+            for (col = 0; col < tw; col++)
+                snap_row[col] = rfb_get_u16(fb_row + (size_t)col * 2);
+        }
+        fb_row += stride;
     }
 
     bg = snapshot[0];
@@ -251,8 +327,7 @@ classified:
 
     if (solid) {
         out[n++] = RFB_HEXTILE_BACKGROUND_SPEC;
-        rfb_pixfmt_pack_pixel(rfb_pixfmt_convert_pixel(bg, dst), dst, out + n);
-        n += bytespp;
+        n += hex_put_colour(out + n, bg, dst, lut);
         return n;
     }
 
@@ -266,26 +341,23 @@ classified:
             subenc |= RFB_HEXTILE_SUBRECTS_COLOURED;
         out[n++] = subenc;
 
-        rfb_pixfmt_pack_pixel(rfb_pixfmt_convert_pixel(bg, dst), dst, out + n);
-        n += bytespp;
-        if (two_colour) {
-            rfb_pixfmt_pack_pixel(rfb_pixfmt_convert_pixel(second, dst), dst, out + n);
-            n += bytespp;
-        }
+        n += hex_put_colour(out + n, bg, dst, lut);
+        if (two_colour)
+            n += hex_put_colour(out + n, second, dst, lut);
         /* num-subrects: position known now, value known only after the
          * emit pass -- backpatched below (issue #74, replacing the old
          * separate hex_count_runs pass over the whole tile). */
         count_pos = n++;
         n += hex_emit_runs(out + n, snapshot, tw, th, bg, !two_colour, dst,
-                           &run_count);
+                           lut, &run_count);
         out[count_pos] = (uint8_t)run_count;
     }
     return n;
 }
 
-size_t rfb_encode_hextile(uint8_t *out, const uint8_t *fb, size_t stride,
-                          uint16_t x, uint16_t y, uint16_t w, uint16_t h,
-                          const rfb_pixfmt *dst)
+static size_t hex_encode_rect(uint8_t *out, const uint8_t *fb, size_t stride,
+                              uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                              const rfb_pixfmt *dst, const uint32_t *lut)
 {
     size_t n = rfb_write_rect_header(out, x, y, w, h, RFB_ENC_HEXTILE);
     uint16_t tiles_x = (uint16_t)((w + RFB_HEXTILE_TILE_SIZE - 1) / RFB_HEXTILE_TILE_SIZE);
@@ -304,8 +376,23 @@ size_t rfb_encode_hextile(uint8_t *out, const uint8_t *fb, size_t stride,
             if ((uint32_t)(tx * RFB_HEXTILE_TILE_SIZE) + tile_w > w)
                 tile_w = (uint16_t)(w - tx * RFB_HEXTILE_TILE_SIZE);
 
-            n += hex_encode_tile(out + n, fb, stride, tile_x, tile_y, tile_w, tile_h, dst);
+            n += hex_encode_tile(out + n, fb, stride, tile_x, tile_y, tile_w, tile_h,
+                                 dst, lut);
         }
     }
     return n;
+}
+
+size_t rfb_encode_hextile(uint8_t *out, const uint8_t *fb, size_t stride,
+                          uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                          const rfb_pixfmt *dst)
+{
+    return hex_encode_rect(out, fb, stride, x, y, w, h, dst, NULL);
+}
+
+size_t rfb_encode_hextile_clut(uint8_t *out, const uint8_t *fb, size_t stride,
+                               uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                               const rfb_pixfmt *dst, const uint32_t lut[256])
+{
+    return hex_encode_rect(out, fb, stride, x, y, w, h, dst, lut);
 }

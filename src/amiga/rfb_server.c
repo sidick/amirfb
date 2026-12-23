@@ -848,7 +848,7 @@ static void amirfb_send_shadow_rect_hextile(struct conn *c, uint16_t x, uint16_t
     /* Uses c->width/c->fb_base, not fresh g_amirfb_active_geometry/
      * g_amirfb_active_fb reads -- see amirfb_send_shadow_rect's identical
      * comment. */
-    size_t stride = (size_t)c->width * AMIRFB_BYTESPERPIXEL;
+    size_t stride = (size_t)c->width * c->native_bpp;
     /* issue #75: the strip count is known up front, so all strips ship
      * as rects of ONE FramebufferUpdate message (header written once,
      * nrects = strips) instead of each strip being its own complete
@@ -863,6 +863,11 @@ static void amirfb_send_shadow_rect_hextile(struct conn *c, uint16_t x, uint16_t
     uint16_t row = 0;
     int first = 1;
 
+    /* Once per call, not per strip, so every strip of this message shows
+     * the same palette. */
+    if (c->native_bpp == 1)
+        amirfb_refresh_clut_lut(&c->pixfmt);
+
     while (row < h) {
         uint16_t this_h = (uint16_t)(h - row);
         size_t n;
@@ -870,8 +875,13 @@ static void amirfb_send_shadow_rect_hextile(struct conn *c, uint16_t x, uint16_t
         if (this_h > RFB_HEXTILE_TILE_SIZE)
             this_h = RFB_HEXTILE_TILE_SIZE;
 
-        n = rfb_encode_hextile(buf + 4, c->fb_base, stride, x,
-                               (uint16_t)(y + row), w, this_h, &c->pixfmt);
+        if (c->native_bpp == 1)
+            n = rfb_encode_hextile_clut(buf + 4, c->fb_base, stride, x,
+                                        (uint16_t)(y + row), w, this_h,
+                                        &c->pixfmt, g_clut_lut);
+        else
+            n = rfb_encode_hextile(buf + 4, c->fb_base, stride, x,
+                                   (uint16_t)(y + row), w, this_h, &c->pixfmt);
         if (first) {
             rfb_write_update_header(buf, nstrips);
             if (sock_write(c, buf, 4 + n) < 0)
@@ -894,15 +904,7 @@ static void amirfb_send_shadow_rect_hextile(struct conn *c, uint16_t x, uint16_t
 static void amirfb_send_content(struct conn *c, uint16_t x, uint16_t y,
                                 uint16_t w, uint16_t h)
 {
-    /* issue #11: Hextile's tile snapshot/classification (rfb_encode.c's
-     * hex_encode_tile) hardcodes a 2-byte/pixel source read -- reading a
-     * 1-byte/pixel CLUT source through it would misalign every row and
-     * corrupt the stream. No CLUT-aware Hextile variant exists yet
-     * (documented scope limitation, not an oversight) -- CLUT screens
-     * always fall back to Raw, regardless of what the client advertised,
-     * same "unsupported encoding degrades to the always-correct re-encode
-     * path" shape as the RRE/CopyRect fallbacks in amirfb_send_dirty_rec. */
-    if (c->hextile_supported && c->native_bpp != 1) {
+    if (c->hextile_supported) {
         amirfb_send_shadow_rect_hextile(c, x, y, w, h);
         return;
     }
@@ -1139,12 +1141,16 @@ static void amirfb_send_dirty_rec(struct conn *c, const dirty_rec *r)
         /* issue #11: r->color is a native pixel value in whatever format
          * was active when the FillRect happened -- for R5G6B5 that's a
          * value rfb_pixfmt_convert_pixel understands directly, but for a
-         * CLUT screen it's really an 8-bit palette INDEX, not something
-         * that function's R5/G6/B5 bit-shifting can interpret at all.
-         * Rather than add a CLUT-aware RRE variant, just fall back to the
-         * always-correct shadow re-encode path (same shape as the
-         * !rre_supported case just below) -- RRE here was only ever a
-         * synthesis shortcut, never the sole way to represent this rect. */
+         * CLUT screen it's really an 8-bit palette INDEX.
+         *
+         * CLUT fills deliberately re-encode from the shadow rather than
+         * going through the palette LUT into RRE. RRE sends the colour
+         * the fill drew, not what is there now, and that lost the screen
+         * depth gadget on an 8-bit Workbench: Intuition refills the title
+         * bar, then redraws the gadget without any hook seeing it. The
+         * tile's hash ends up where it started, so the scan never resends
+         * it. Re-encoding reads the finished pixels, and Hextile sends a
+         * flat 16x16 tile in a few bytes anyway. */
         if (!c->rre_supported || c->native_bpp == 1) {
             amirfb_send_content(c, r->x, r->y, r->w, r->h);
             break;

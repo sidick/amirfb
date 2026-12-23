@@ -113,8 +113,11 @@ size_t rfb_encode_cursor(uint8_t *out, uint16_t hotspot_x, uint16_t hotspot_y,
  * cheap enough for real 68030-class hardware (this issue's own stated
  * concern: measure cost, fall back to Raw+RRE+CopyRect if too heavy).
  *
+ * Solid tiles, the bulk of a typical desktop, skip even that: a longword
+ * compare over the tile finds them before any snapshot is taken.
+ *
  * Per-tile worst case is the >2-colour/255-runs path:
- * 1 + bytespp(dst) + 255*(bytespp(dst)+2) bytes. Caller sizes `out` for
+ * 2 + bytespp(dst) + 255*(bytespp(dst)+2) bytes. Caller sizes `out` for
  * header + tiles_across*tiles_down times that. Returns total bytes
  * written. */
 #define RFB_HEXTILE_TILE_SIZE 16
@@ -122,6 +125,13 @@ size_t rfb_encode_cursor(uint8_t *out, uint16_t hotspot_x, uint16_t hotspot_y,
 size_t rfb_encode_hextile(uint8_t *out, const uint8_t *fb, size_t stride,
                           uint16_t x, uint16_t y, uint16_t w, uint16_t h,
                           const rfb_pixfmt *dst);
+
+/* rfb_encode_hextile for a 1-byte/pixel CLUT framebuffer: `lut` maps each
+ * pen to dst's format and must have been built for this same dst by
+ * rfb_pixfmt_build_clut_lut. Same output format and worst case. */
+size_t rfb_encode_hextile_clut(uint8_t *out, const uint8_t *fb, size_t stride,
+                               uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                               const rfb_pixfmt *dst, const uint32_t lut[256]);
 
 /* ExtendedDesktopSize pseudo-encoding (issue #13; TigerVNC/RealVNC
  * extension, not RFC 6143 itself -- see rfb_proto.h). Single-screen only
