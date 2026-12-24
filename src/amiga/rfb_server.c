@@ -2,8 +2,7 @@
  * rfb_server.c -- Phase 1 RFB server process for amirfb.card.
  *
  * See rfb_server.h. Bridges the portable, transport-agnostic RFB core
- * (src/rfb/) onto bsdsocket.library: one client at a time, always a
- * full-frame Raw update on any FramebufferUpdateRequest. Networking
+ * (src/rfb/) onto bsdsocket.library, one client at a time. Networking
  * pattern (opportunistic OpenLibrary, dotted-quad/hostname handling
  * where relevant) follows ~/src/amiauth/src/amiga/sntp.c.
  *
@@ -185,15 +184,12 @@ static int g_amirfb_vsync_bump_pending;
 
 void AmirfbServerPushDirty(const dirty_rec *rec)
 {
-    /* issue #53: the periodic tile-hash scan (amirfb_tile_changed, below)
-     * also calls dirty_queue_push() directly, from the consumer's own
-     * task -- making it a second producer alongside card hooks, which can
-     * run "sometimes at interrupt time" per CLAUDE.md. Without this,
-     * a hook could preempt the tile-hash scan's own push mid-write to
-     * recs[]/tail, and both writers advancing tail leaves one ring slot
-     * never actually written. Disable()/Enable() (not Forbid()/Permit(),
-     * which don't block interrupts) makes both push sites mutually
-     * exclusive against each other and against interrupt-time hooks. */
+    /* issue #53: hooks run in whichever task is rendering, "sometimes at
+     * interrupt time" per CLAUDE.md, so one push can preempt another
+     * mid-write to recs[]/tail, and both writers advancing tail leaves one
+     * ring slot never actually written. Disable()/Enable() (not
+     * Forbid()/Permit(), which don't block interrupts) keeps pushes
+     * mutually exclusive. */
     Disable();
     dirty_queue_push(&g_dirty_queue, rec);
     Enable();
@@ -201,28 +197,36 @@ void AmirfbServerPushDirty(const dirty_rec *rec)
         Signal(g_server_task, 1UL << g_dirty_signal_num);
 }
 
-/* ---- tile-hash scanning (P3, issue #10) ----------------------------------
+/* ---- tile hashes (P3, issue #10) ------------------------------------------
  *
- * Catches direct CPU writes under LockBitMap, which no render-vector hook
- * can see at all -- confirmed live: opening a Workbench menu renders its
- * dropdown correctly into the shadow buffer but produces zero records
- * through any hook, including a temporarily-instrumented
- * BlitRectNoMaskComplete (the one deliberately-unhooked vector), proving
- * this is genuinely unobservable rather than a missing hook. See
- * src/rfb/tile_hash.h.
+ * One hash per 32x32 tile of what the client was last sent
+ * (TILE_HASH_UNKNOWN if we can't tell). Entries only ever change when
+ * content goes out, never merely because the server looked at a tile:
+ * while the table recorded what the scan had last SEEN, a FillRect or blit
+ * sent from its op record and then drawn over by something no hook saw
+ * could end with the hash unchanged and the client wrong for good.
  *
- * Runs from the server's own task (not a card hook), paced by
- * serve_connection's WaitSelect() timeout rather than a separate
- * timer.device -- see AMIRFB_TILE_HASH_INTERVAL below. Pushes discovered
- * changes directly into g_dirty_queue (no Signal() needed: we're already
- * about to check amirfb_try_send_update() in the same loop iteration).
+ * Two users. Rects reported by the card hooks are checked against it, so
+ * pixels the client already has aren't sent again. And a chunked scan
+ * (amirfb_try_send_update) catches direct CPU writes under LockBitMap,
+ * which no render-vector hook can see at all -- confirmed live: opening a
+ * Workbench menu renders its dropdown correctly into the shadow buffer but
+ * produces zero records through any hook, including a
+ * temporarily-instrumented BlitRectNoMaskComplete (the one
+ * deliberately-unhooked vector), proving this is genuinely unobservable
+ * rather than a missing hook. See src/rfb/tile_hash.h.
+ *
+ * Hashes are always taken before the pixels are read for encoding. A write
+ * landing in between then leaves a hash that no longer matches the
+ * framebuffer, so the tile is sent again; the other order would record
+ * content the client never got.
  *
  * Sized for the largest registered mode (issue #29, AMIRFB_MAX_WIDTH/
  * HEIGHT in amirfb_card.h), not whichever is currently active -- a
- * static array needs a compile-time bound. tile_hash_scan is always
+ * static array needs a compile-time bound. The hash functions are always
  * called with the real active width/height, so a smaller active mode
- * just uses a sub-region of this array; re-priming happens per
- * connection regardless (see serve_connection). */
+ * just uses a sub-region of this array; every connection starts with a
+ * full frame, which fills it. */
 #define AMIRFB_TILE_HASH_MAX_TILES \
     (((AMIRFB_MAX_WIDTH + TILE_HASH_TILE_SIZE - 1) / TILE_HASH_TILE_SIZE) * \
      ((AMIRFB_MAX_HEIGHT + TILE_HASH_TILE_SIZE - 1) / TILE_HASH_TILE_SIZE))
@@ -242,7 +246,8 @@ static uint32_t g_tile_hashes[AMIRFB_TILE_HASH_MAX_TILES];
  * once per interval, which turned out to be false by two orders of
  * magnitude (9+ real seconds, live-measured under Copperline). The scan
  * itself is now chunked (AMIRFB_TILE_HASH_CHUNK_TILES below) and runs
- * unconditionally every iteration instead of being time-gated at all. */
+ * every iteration that has a client request to answer instead of being
+ * time-gated at all. */
 #define AMIRFB_TILE_HASH_INTERVAL_US 500000
 
 /* issue #66: tiles visited per tile_hash_scan_chunk() call in
@@ -266,61 +271,18 @@ static uint32_t g_tile_hashes[AMIRFB_TILE_HASH_MAX_TILES];
  * chunk stays safe regardless of host speed. */
 #define AMIRFB_TILE_HASH_CHUNK_TILES 32
 
-/* issue #75: accumulator merging horizontally-adjacent changed tiles
- * into one span before pushing. The chunked scan visits tiles in
- * row-major order, so a scroll/repaint dirtying a run of tiles in one
- * tile row used to cost one dirty_rec -- and downstream one complete
- * FramebufferUpdate message, i.e. two send() calls -- PER TILE; merging
- * turns a contiguous run into a single rec/message. Purely consumer-task
- * state (lives on serve_connection's loop, passed as the scan callback's
- * ctx and flushed right after each chunk call), so the interrupt-time
- * hook producers and the issue-#53 Disable()/Enable() discipline are
- * untouched. Spans never merge across chunk calls (each call flushes) or
- * across the scan's wrap-around (the wrap changes y, failing the
- * same-row check) -- both just cost an extra rec, never a wrong one. */
-struct amirfb_tile_span {
-    int have;
-    uint16_t x, y, w, h;
-};
-
-static void amirfb_tile_span_flush(struct amirfb_tile_span *span)
-{
-    dirty_rec rec;
-
-    if (!span->have)
-        return;
-    span->have = 0;
-    memset(&rec, 0, sizeof(rec));
-    rec.op = DIRTY_OP_GENERIC;
-    rec.x = span->x; rec.y = span->y; rec.w = span->w; rec.h = span->h;
-    /* See the matching Disable()/Enable() comment in AmirfbServerPushDirty
-     * (issue #53) -- this is the tile-hash scan's own push, the second
-     * producer that needs to be mutually exclusive with card hooks. */
-    Disable();
-    dirty_queue_push(&g_dirty_queue, &rec);
-    Enable();
-}
-
-static void amirfb_tile_changed(void *ctx, uint16_t x, uint16_t y, uint16_t w, uint16_t h)
-{
-    struct amirfb_tile_span *span = ctx;
-
-    if (span->have && y == span->y && h == span->h &&
-        x == (uint16_t)(span->x + span->w)) {
-        span->w = (uint16_t)(span->w + w);
-        return;
-    }
-    amirfb_tile_span_flush(span);
-    span->x = x; span->y = y; span->w = w; span->h = h;
-    span->have = 1;
-}
-
 struct conn {
     int fd;
     rfb_pixfmt pixfmt;   /* client's negotiated format, via on_set_pixel_format */
     int pending_request;      /* an unanswered FramebufferUpdateRequest exists */
     int pending_incremental;  /* ...and it was incremental (defer if nothing dirty) */
     int first_update_pending; /* next answer must be a full baseline frame */
+    ULONG clut_generation_sent; /* g_amirfb_clut_generation the last full
+                                 * frame started with -- a newer palette
+                                 * recolours everything the client has, which
+                                 * the pen hashes can't show. */
+    uint16_t copied_x0, copied_y0;  /* bounds of the CopyRects sent but not */
+    uint16_t copied_x1, copied_y1;  /* yet checked; x1 == 0 means none */
     ULONG cursor_generation_sent; /* g_amirfb_cursor_generation last sent to
                                     * this client (0 == never sent) */
     int cursor_supported;     /* client's SetEncodings included -239 */
@@ -364,8 +326,7 @@ struct conn {
                                * that scan is up to. Reset to 0 wherever
                                * geometry changes underneath it (a stale
                                * cursor indexes the previous width's tile
-                               * grid), matching every OTHER full/one-off
-                               * tile_hash_scan() call site in this file. */
+                               * grid). */
 };
 
 static int sock_write_raw(struct conn *c, const uint8_t *buf, size_t len)
@@ -516,7 +477,7 @@ void AmirfbServerUpdateCursor(UWORD width, UWORD height, WORD hotspot_x, WORD ho
 /* issue #11: the current CLUT palette, one R,G,B UBYTE triple per index
  * (0-255 each -- see rfb_server.h's own comment). g_amirfb_clut_generation
  * mirrors the cursor/vsync generation-counter pattern already established
- * here: bumped on every update so the send path (below) can tell "have I
+ * here: bumped on every change so the send path (below) can tell "have I
  * already encoded against the current palette" without re-copying/
  * re-converting 256 entries speculatively on every single rect. */
 static UBYTE g_amirfb_clut[AMIRFB_CLUT_ENTRIES][3];
@@ -524,6 +485,7 @@ static ULONG g_amirfb_clut_generation;
 
 void AmirfbServerUpdateClut(UWORD start, UWORD count, const UBYTE *rgb)
 {
+    UBYTE changed = 0;
     UWORD i;
 
     if (start >= AMIRFB_CLUT_ENTRIES)
@@ -533,11 +495,18 @@ void AmirfbServerUpdateClut(UWORD start, UWORD count, const UBYTE *rgb)
 
     Disable();
     for (i = 0; i < count; i++) {
-        g_amirfb_clut[start + i][0] = rgb[i * 3 + 0];
-        g_amirfb_clut[start + i][1] = rgb[i * 3 + 1];
-        g_amirfb_clut[start + i][2] = rgb[i * 3 + 2];
+        UBYTE *entry = g_amirfb_clut[start + i];
+
+        changed |= (UBYTE)((entry[0] ^ rgb[i * 3 + 0]) |
+                           (entry[1] ^ rgb[i * 3 + 1]) |
+                           (entry[2] ^ rgb[i * 3 + 2]));
+        entry[0] = rgb[i * 3 + 0];
+        entry[1] = rgb[i * 3 + 1];
+        entry[2] = rgb[i * 3 + 2];
     }
-    g_amirfb_clut_generation++;
+    /* A new generation costs a full frame, so not for the same colours. */
+    if (changed)
+        g_amirfb_clut_generation++;
     Enable();
 }
 
@@ -636,8 +605,8 @@ static void amirfb_send_cursor_rect(struct conn *c)
  * section that snapshots the palette, so the cached generation can never
  * claim a NEWER palette than the bytes the LUT was actually built from;
  * a bump landing just after only means one extra rebuild on the next
- * rect (and the palette hook pushes a full-screen DIRTY_OP_PALETTE
- * record anyway, so a resend at the new palette always follows).
+ * rect (and amirfb_try_send_update answers a new generation with a full
+ * frame, so a resend at the new palette always follows).
  *
  * g_clut_lut_pixfmt is compared/stored with memcmp/memcpy over the whole
  * struct: every pixfmt reaching here was built by memset-first
@@ -839,8 +808,22 @@ static void amirfb_send_shadow_rect(struct conn *c, uint16_t x, uint16_t y,
 #define AMIRFB_HEXTILE_BUF_LEN \
     (RFB_RECT_HEADER_LEN + AMIRFB_HEXTILE_TILES_PER_ROW * AMIRFB_HEXTILE_TILE_WORST_CASE)
 
+/* Records tiles as sent, for content about to go out that wasn't found by
+ * a hash check in the first place. */
+static void amirfb_record_tiles(struct conn *c, uint16_t x, uint16_t y,
+                                uint16_t w, uint16_t h)
+{
+    tile_hash_check_rect(c->fb_base, (size_t)c->width * c->native_bpp,
+                         c->native_bpp, c->width, c->height, g_tile_hashes,
+                         x, y, w, h, NULL, NULL);
+}
+
+/* `record`: also hash the tiles (the rect must then start on a tile
+ * boundary), each row of them just before its first strip is encoded -- a
+ * full frame can take seconds, and hashing it all up front would leave
+ * that long for a change to come and go unnoticed. */
 static void amirfb_send_shadow_rect_hextile(struct conn *c, uint16_t x, uint16_t y,
-                                            uint16_t w, uint16_t h)
+                                            uint16_t w, uint16_t h, int record)
 {
     /* 4 leading bytes reserved for the FramebufferUpdate header (issue
      * #75) so the first strip goes out in the same send() as it. */
@@ -875,6 +858,14 @@ static void amirfb_send_shadow_rect_hextile(struct conn *c, uint16_t x, uint16_t
         if (this_h > RFB_HEXTILE_TILE_SIZE)
             this_h = RFB_HEXTILE_TILE_SIZE;
 
+        if (record && row % TILE_HASH_TILE_SIZE == 0) {
+            uint16_t tiles_h = (uint16_t)(h - row);
+
+            if (tiles_h > TILE_HASH_TILE_SIZE)
+                tiles_h = TILE_HASH_TILE_SIZE;
+            amirfb_record_tiles(c, x, (uint16_t)(y + row), w, tiles_h);
+        }
+
         if (c->native_bpp == 1)
             n = rfb_encode_hextile_clut(buf + 4, c->fb_base, stride, x,
                                         (uint16_t)(y + row), w, this_h,
@@ -899,16 +890,19 @@ static void amirfb_send_shadow_rect_hextile(struct conn *c, uint16_t x, uint16_t
  * advertised it) or Raw (unchanged path, still a single message --
  * amirfb_send_shadow_rect's own batching keeps its buffer small already,
  * see its doc comment). Always sends at least one complete message, never
- * appends to one the caller started -- see amirfb_send_cursor_rect and
- * amirfb_send_dirty_rec for why every physical rect is self-contained. */
+ * appends to one the caller started -- see amirfb_send_cursor_rect for
+ * why every physical rect is self-contained. `record` as for
+ * amirfb_send_shadow_rect_hextile. */
 static void amirfb_send_content(struct conn *c, uint16_t x, uint16_t y,
-                                uint16_t w, uint16_t h)
+                                uint16_t w, uint16_t h, int record)
 {
     if (c->hextile_supported) {
-        amirfb_send_shadow_rect_hextile(c, x, y, w, h);
+        amirfb_send_shadow_rect_hextile(c, x, y, w, h, record);
         return;
     }
 
+    if (record)
+        amirfb_record_tiles(c, x, y, w, h);
     {
         uint8_t hdr[4];
         if (sock_write(c, hdr, rfb_write_update_header(hdr, 1)) < 0)
@@ -981,8 +975,17 @@ static void amirfb_send_splash(struct conn *c)
     }
 }
 
+/* Sends the whole screen and records all of it as sent, so anything still
+ * queued is dropped first: hooks push after drawing, so this frame already
+ * includes it. Also answers whatever request is outstanding. */
 static void amirfb_send_full_frame(struct conn *c)
 {
+    dirty_queue_init(&g_dirty_queue);
+    c->copied_x1 = 0;
+    c->pending_request      = 0;
+    c->pending_incremental  = 0;
+    c->first_update_pending = 0;
+
     /* issue #62: no real screen has opened on the board yet -- show the
      * idle splash rather than the black cleared arena, so a connecting
      * user can tell the driver is alive and waiting. */
@@ -992,7 +995,8 @@ static void amirfb_send_full_frame(struct conn *c)
         return;
     }
     c->showing_splash = 0;
-    amirfb_send_content(c, 0, 0, c->width, c->height);
+    c->clut_generation_sent = g_amirfb_clut_generation;
+    amirfb_send_content(c, 0, 0, c->width, c->height, 1);
     amirfb_maybe_send_cursor(c);
     g_amirfb_vsync_bump_pending = 1;
 }
@@ -1003,10 +1007,8 @@ static void amirfb_send_full_frame(struct conn *c)
  * iteration compares it against this connection's own last-known
  * geometry. On a change:
  *
- *   1. Re-primes the dirty queue and tile-hash baseline at the new size,
- *      exactly like a fresh connection's own setup in serve_connection --
- *      anything queued against the OLD geometry is simply discarded, since
- *      the full frame about to be sent below is already a superset of it.
+ *   1. Discards anything queued against the OLD geometry, since the full
+ *      frame about to be sent below is already a superset of it.
  *   2. Announces the new size via rfb_session_notify_resize(). Per
  *      docs/proposal.md, no rectangle at the old geometry may follow this
  *      announcement -- guaranteed by step 1 having already dropped
@@ -1059,8 +1061,6 @@ static int amirfb_handle_mode_switch(struct conn *c, rfb_session *sess)
         return 0;
 
     dirty_queue_init(&g_dirty_queue);
-    tile_hash_scan(new_base, (size_t)new_w * new_bpp, new_bpp,
-                   new_w, new_h, g_tile_hashes, NULL, NULL);
     /* issue #66: the periodic chunked scan's cursor indexes the OLD
      * width's tile grid -- stale after a geometry change, so restart it
      * from the top rather than resuming at a now-meaningless position. */
@@ -1080,23 +1080,129 @@ static int amirfb_handle_mode_switch(struct conn *c, rfb_session *sess)
     c->native_bpp = new_bpp;
     c->fb_base    = new_base;
     amirfb_send_full_frame(c);
-    c->pending_request      = 0;
-    c->pending_incremental  = 0;
-    c->first_update_pending = 0;
     return 0;
 }
 
-/* Encode one drained dirty_rec as its own complete, self-contained
- * FramebufferUpdate message (issue #36 -- previously the caller wrote one
- * shared header up front sized for exactly one rect per record, which
- * broke the moment a GENERIC/PALETTE record needed Hextile's multi-message
- * batching; a single dirty_rec is not reliably bounded below full-screen
- * size, see dirty_queue.c's own degrade-area check, which only applies
- * once coalescing has already started). FillRect/CopyRect synthesise
- * directly from the op record -- no pixel data read at all, always
- * exactly one small message; anything else re-encodes from the shadow
- * buffer via amirfb_send_content -- one message either way since issue
- * #75 (Raw always was; Hextile's strips now share one message too).
+/* issue #75: accumulator merging horizontally-adjacent changed tiles into
+ * one span before sending. Tiles are visited in row-major order, so a
+ * scroll/repaint dirtying a run of tiles in one tile row used to cost one
+ * complete FramebufferUpdate message, i.e. two send() calls, PER TILE;
+ * merging turns a contiguous run into a single message. Passed as the hash
+ * check's ctx and flushed right after each check. Spans never merge across
+ * checks or across the scan's wrap-around (the wrap changes y, failing the
+ * same-row test) -- both just cost an extra message, never a wrong one. */
+struct amirfb_tile_span {
+    struct conn *c;
+    int have;
+    uint16_t x, y, w, h;
+};
+
+/* Sends the span's current pixels, as RRE when it is one flat colour.
+ * That is read back from the framebuffer rather than taken from a FillRect
+ * record: RRE sent from the record shows the colour the fill drew, not
+ * what is there now, which lost the screen depth gadget on an 8-bit
+ * Workbench -- Intuition refills the title bar, then redraws the gadget
+ * without any hook seeing it.
+ *
+ * RFC 6143 only obliges a client to support Raw -- one that omitted RRE
+ * from SetEncodings would be within its rights to reject it (issue #37). */
+static void amirfb_tile_span_flush(struct amirfb_tile_span *span)
+{
+    struct conn *c = span->c;
+    uint16_t colour;
+
+    if (!span->have)
+        return;
+    span->have = 0;
+
+    if (c->rre_supported &&
+        rfb_rect_is_solid(c->fb_base, (size_t)c->width * c->native_bpp,
+                          span->x, span->y, span->w, span->h,
+                          c->native_bpp == 1, &colour)) {
+        /* update header(4) + rect header + num-subrects(4) + up to 4
+         * bytes/pixel. */
+        uint8_t buf[4 + RFB_RECT_HEADER_LEN + 4 + 4];
+        uint32_t wire;
+        size_t n;
+
+        if (c->native_bpp == 1) {
+            amirfb_refresh_clut_lut(&c->pixfmt);
+            wire = g_clut_lut[colour];
+        } else {
+            wire = rfb_pixfmt_convert_pixel(colour, &c->pixfmt);
+        }
+        n = rfb_write_update_header(buf, 1);
+        n += rfb_encode_rre_solid(buf + n, span->x, span->y, span->w, span->h,
+                                  wire, &c->pixfmt);
+        sock_write(c, buf, n);
+        return;
+    }
+    amirfb_send_content(c, span->x, span->y, span->w, span->h, 0);
+}
+
+static void amirfb_tile_changed(void *ctx, uint16_t x, uint16_t y, uint16_t w, uint16_t h)
+{
+    struct amirfb_tile_span *span = ctx;
+
+    if (span->have && y == span->y && h == span->h &&
+        x == (uint16_t)(span->x + span->w)) {
+        span->w = (uint16_t)(span->w + w);
+        return;
+    }
+    amirfb_tile_span_flush(span);
+    span->x = x; span->y = y; span->w = w; span->h = h;
+    span->have = 1;
+}
+
+/* Sends whichever of the tiles under a rect the client doesn't have.
+ * Returns how many that was. */
+static size_t amirfb_send_changed_tiles(struct conn *c, uint16_t x, uint16_t y,
+                                        uint16_t w, uint16_t h)
+{
+    struct amirfb_tile_span span;
+    size_t changed;
+
+    span.c = c;
+    span.have = 0;
+    changed = tile_hash_check_rect(c->fb_base, (size_t)c->width * c->native_bpp,
+                                   c->native_bpp, c->width, c->height,
+                                   g_tile_hashes, x, y, w, h,
+                                   amirfb_tile_changed, &span);
+    amirfb_tile_span_flush(&span);
+    return changed;
+}
+
+/* A CopyRect moves whatever the client has at the source, which needn't be
+ * what was there when the Amiga did the blit: either side may have been
+ * drawn on since. So it only puts the result on screen quickly; the
+ * destination's hashes are forgotten, and once the queue goes quiet
+ * amirfb_try_send_update sends the real pixels. */
+static void amirfb_send_copyrect(struct conn *c, const dirty_rec *r)
+{
+    uint16_t x1 = (uint16_t)(r->x + r->w), y1 = (uint16_t)(r->y + r->h);
+    uint8_t buf[4 + RFB_RECT_HEADER_LEN + 4];
+    size_t n = rfb_write_update_header(buf, 1);
+
+    n += rfb_encode_copyrect(buf + n, r->x, r->y, r->w, r->h, r->src_x, r->src_y);
+    if (sock_write(c, buf, n) < 0)
+        return;
+
+    tile_hash_forget_rect(c->width, g_tile_hashes, r->x, r->y, r->w, r->h);
+    if (c->copied_x1 == 0) {
+        c->copied_x0 = r->x; c->copied_y0 = r->y;
+        c->copied_x1 = x1;   c->copied_y1 = y1;
+        return;
+    }
+    if (r->x < c->copied_x0) c->copied_x0 = r->x;
+    if (r->y < c->copied_y0) c->copied_y0 = r->y;
+    if (x1 > c->copied_x1)   c->copied_x1 = x1;
+    if (y1 > c->copied_y1)   c->copied_y1 = y1;
+}
+
+/* Handles one drained dirty_rec, returning non-zero if anything was sent.
+ * Except for CopyRect, a record only says where to look: what goes out is
+ * the current content of the tiles under it that the client doesn't
+ * already have.
  *
  * Final defensive bounds check (issue #28): every producer-side push site
  * is now clamped against the active geometry at push time (see
@@ -1115,103 +1221,66 @@ static int amirfb_handle_mode_switch(struct conn *c, rfb_session *sess)
  * describing a rect that doesn't fit what THIS client has actually been
  * told the desktop size is. Cheap (a few comparisons) and a no-op for
  * every legitimately-in-bounds record. */
-static void amirfb_send_dirty_rec(struct conn *c, const dirty_rec *r)
+static int amirfb_send_dirty_rec(struct conn *c, const dirty_rec *r)
 {
     dirty_rec clamped = *r;
 
+    /* A palette change draws nothing; amirfb_try_send_update goes by the
+     * palette's generation instead. */
+    if (r->op == DIRTY_OP_PALETTE)
+        return 0;
+
     if (clamped.x >= c->width || clamped.y >= c->height)
-        return;
+        return 0;
     if ((uint32_t)clamped.x + clamped.w > c->width)
         clamped.w = (uint16_t)(c->width - clamped.x);
     if ((uint32_t)clamped.y + clamped.h > c->height)
         clamped.h = (uint16_t)(c->height - clamped.y);
     if (clamped.w == 0 || clamped.h == 0)
-        return;
-    r = &clamped;
+        return 0;
 
-    switch (r->op) {
-    case DIRTY_OP_FILLRECT:
-        /* RFC 6143 only obliges a client to support Raw -- a client that
-         * omitted RRE from SetEncodings would be within its rights to
-         * reject it (issue #37). Degrading to the shadow-buffer re-encode
-         * path is cheap and correct: the pixels are already right in the
-         * framebuffer regardless of which wire encoding describes them,
-         * since RRE here is purely a synthesis shortcut (no pixel read),
-         * not the only way to represent this rect. */
-        /* issue #11: r->color is a native pixel value in whatever format
-         * was active when the FillRect happened -- for R5G6B5 that's a
-         * value rfb_pixfmt_convert_pixel understands directly, but for a
-         * CLUT screen it's really an 8-bit palette INDEX.
-         *
-         * CLUT fills deliberately re-encode from the shadow rather than
-         * going through the palette LUT into RRE. RRE sends the colour
-         * the fill drew, not what is there now, and that lost the screen
-         * depth gadget on an 8-bit Workbench: Intuition refills the title
-         * bar, then redraws the gadget without any hook seeing it. The
-         * tile's hash ends up where it started, so the scan never resends
-         * it. Re-encoding reads the finished pixels, and Hextile sends a
-         * flat 16x16 tile in a few bytes anyway. */
-        if (!c->rre_supported || c->native_bpp == 1) {
-            amirfb_send_content(c, r->x, r->y, r->w, r->h);
-            break;
-        }
-        {
-            /* header + num-subrects(4) + up to 4 bytes/pixel. */
-            uint8_t hdr[4];
-            uint8_t buf[RFB_RECT_HEADER_LEN + 4 + 4];
-            uint32_t color = rfb_pixfmt_convert_pixel((uint16_t)r->color, &c->pixfmt);
-            size_t n = rfb_encode_rre_solid(buf, r->x, r->y, r->w, r->h, color, &c->pixfmt);
-            if (sock_write(c, hdr, rfb_write_update_header(hdr, 1)) < 0)
-                return;
-            sock_write(c, buf, n);
-        }
-        break;
-    case DIRTY_OP_COPYRECT:
-        /* Same reasoning as FillRect above -- CopyRect is a synthesis
-         * shortcut too (no pixel read from either the source or
-         * destination), and the destination pixels are already correct
-         * in the shadow framebuffer (the card's *Default renderer already
-         * performed the real blit), so re-encoding the destination rect
-         * from the shadow is a fully correct fallback, not an
-         * approximation. */
-        /* The destination (r->x/y/w/h) was already validated against
-         * c->width/c->height by the clamp above this switch, but the
-         * SOURCE (r->src_x/src_y) hasn't been -- and the producer-side
-         * validation added in amirfb_card.c's AmirfbBlitRect is a
-         * defence, not a proof: same backstop reasoning as the clamp
-         * above (issue #28, independent review). Fall back to the
-         * always-correct re-encode-from-shadow path if the source
-         * doesn't fit either. */
-        if (!c->copyrect_supported ||
-            (uint32_t)r->src_x + r->w > c->width ||
-            (uint32_t)r->src_y + r->h > c->height) {
-            amirfb_send_content(c, r->x, r->y, r->w, r->h);
-            break;
-        }
-        {
-            uint8_t hdr[4];
-            uint8_t buf[RFB_RECT_HEADER_LEN + 4];
-            size_t n = rfb_encode_copyrect(buf, r->x, r->y, r->w, r->h, r->src_x, r->src_y);
-            if (sock_write(c, hdr, rfb_write_update_header(hdr, 1)) < 0)
-                return;
-            sock_write(c, buf, n);
-        }
-        break;
-    case DIRTY_OP_GENERIC:
-    case DIRTY_OP_PALETTE:
-    default:
-        amirfb_send_content(c, r->x, r->y, r->w, r->h);
-        break;
+    /* The SOURCE needs the same backstop as the clamp above (issue #28,
+     * independent review); the destination's own pixels are a correct
+     * answer either way. */
+    if (clamped.op == DIRTY_OP_COPYRECT && c->copyrect_supported &&
+        (uint32_t)clamped.src_x + clamped.w <= c->width &&
+        (uint32_t)clamped.src_y + clamped.h <= c->height) {
+        amirfb_send_copyrect(c, &clamped);
+        return 1;
     }
+    return amirfb_send_changed_tiles(c, clamped.x, clamped.y,
+                                     clamped.w, clamped.h) != 0;
 }
 
-/* Drains the dirty queue (or takes the full-screen-dirty flag) and sends
- * whatever's pending as one or more FramebufferUpdate messages (issue #36:
- * a Hextile re-encode may batch into several), if there's an unanswered
- * request to satisfy. Called after every wake-up in
- * serve_connection's loop -- both client-request-driven (bytes arrived)
- * and dirty-signal-driven (a card hook pushed something) -- so it's a
- * cheap no-op check the rest of the time.
+/* True if a later record covers all of recs[i], so checking it as well
+ * would only hash the same tiles again: every record in the batch was
+ * drawn before the batch was popped. Stops at a CopyRect, whose source has
+ * to be brought up to date first. */
+static int amirfb_rec_superseded(const dirty_rec *recs, size_t i, size_t n)
+{
+    const dirty_rec *r = &recs[i];
+    size_t j;
+
+    if (r->op == DIRTY_OP_COPYRECT)
+        return 0;
+    for (j = i + 1; j < n && recs[j].op != DIRTY_OP_COPYRECT; j++) {
+        const dirty_rec *l = &recs[j];
+
+        if (l->op != DIRTY_OP_PALETTE && l->x <= r->x && l->y <= r->y &&
+            (uint32_t)l->x + l->w >= (uint32_t)r->x + r->w &&
+            (uint32_t)l->y + l->h >= (uint32_t)r->y + r->h)
+            return 1;
+    }
+    return 0;
+}
+
+/* Answers an outstanding request, if there is one and there is anything to
+ * send: whatever the dirty queue points at that the client doesn't have,
+ * plus whatever the next chunk of the tile scan finds. Each span is its
+ * own complete FramebufferUpdate message (issue #36). Called after every
+ * wake-up in serve_connection's loop -- both client-request-driven (bytes
+ * arrived) and dirty-signal-driven (a card hook pushed something) -- so
+ * it's a cheap no-op check the rest of the time.
  *
  * Deliberately ignores the client-specified sub-rect in
  * FramebufferUpdateRequest (x/y/w/h) for now: always answers with
@@ -1222,53 +1291,81 @@ static void amirfb_send_dirty_rec(struct conn *c, const dirty_rec *r)
 static void amirfb_try_send_update(struct conn *c)
 {
     dirty_rec recs[DIRTY_QUEUE_CAPACITY];
-    size_t n;
-    int full;
+    struct amirfb_tile_span span;
+    size_t n, i;
+    int sent = 0;
 
     if (!c->pending_request)
         return;
 
-    if (c->first_update_pending) {
-        /* New connection: no prior frame to diff against, regardless of
-         * what the dirty queue (shared across connections) thinks. */
+    /* New connection: no prior frame to diff against. Non-incremental
+     * means "send everything" (RFC 6143), and a new palette recolours
+     * everything. */
+    if (c->first_update_pending || !c->pending_incremental ||
+        (!c->showing_splash && c->native_bpp == 1 &&
+         c->clut_generation_sent != g_amirfb_clut_generation)) {
         amirfb_send_full_frame(c);
-        c->first_update_pending = 0;
-        c->pending_request = 0;
         return;
     }
 
-    full = dirty_queue_take_full_screen(&g_dirty_queue);
-    n = full ? 0 : dirty_queue_pop(&g_dirty_queue, recs, DIRTY_QUEUE_CAPACITY);
-
-    if (!full && n == 0) {
-        if (!c->pending_incremental) {
-            /* Client wants a fresh frame right now regardless of dirty
-             * state (RFC 6143: non-incremental means "send everything"). */
-            amirfb_send_full_frame(c);
-            c->pending_request = 0;
-        }
-        /* incremental + nothing dirty: leave the request pending and wait
-         * for the next wake-up (client bytes or a dirty signal) rather
-         * than answer with an empty/wasted update. */
+    /* Nothing on the board to compare the splash with. serve_connection
+     * replaces it as soon as there is. */
+    if (c->showing_splash)
         return;
-    }
 
-    if (full) {
-        amirfb_send_full_frame(c);
+    if (dirty_queue_take_full_screen(&g_dirty_queue)) {
+        /* Too many records to keep: look everywhere. */
+        sent = amirfb_send_changed_tiles(c, 0, 0, c->width, c->height) != 0;
+        c->copied_x1 = 0;
+        g_amirfb_vsync_bump_pending = 1;
     } else {
-        /* No shared header/nrects here (issue #36) -- each drained record
-         * sends itself as one or more complete, self-contained messages
-         * via amirfb_send_dirty_rec, since a GENERIC/PALETTE record's
-         * Hextile re-encode may need more than one. */
-        size_t i;
+        n = dirty_queue_pop(&g_dirty_queue, recs, DIRTY_QUEUE_CAPACITY);
         for (i = 0; i < n; i++)
-            amirfb_send_dirty_rec(c, &recs[i]);
+            if (!amirfb_rec_superseded(recs, i, n))
+                sent |= amirfb_send_dirty_rec(c, &recs[i]);
         /* issue #33: one bump per drained batch, not per rect -- this is a
          * pacing signal for "did a real update cycle just complete", not a
-         * count of how many rects it contained. */
-        g_amirfb_vsync_bump_pending = 1;
+         * count of how many rects it contained. A batch that changed
+         * nothing the client can see still counts. */
+        if (n > 0) {
+            g_amirfb_vsync_bump_pending = 1;
+        } else if (c->copied_x1 != 0) {
+            uint16_t x0 = c->copied_x0, y0 = c->copied_y0;
+            uint16_t x1 = c->copied_x1, y1 = c->copied_y1;
+
+            c->copied_x1 = 0;
+            sent = amirfb_send_changed_tiles(c, x0, y0, (uint16_t)(x1 - x0),
+                                             (uint16_t)(y1 - y0)) != 0;
+        }
     }
-    c->pending_request = 0;
+
+    /* The scan for changes no hook reported: a small, bounded chunk per
+     * call. issue #66: a full sweep in one go was live-measured at 9.26
+     * seconds for 800x600 under Copperline, freezing this connection's
+     * request and dirty-signal handling (and, since this server only ever
+     * serves one client at a time, any new connection too) for all of it.
+     *
+     * Like every send path it uses the connection's own geometry and base,
+     * never a fresh g_amirfb_active_geometry read: an independent read
+     * could see a mode switch amirfb_handle_mode_switch() hasn't announced
+     * yet, and send rects outside the desktop the client knows (issue
+     * #28). */
+    span.c = c;
+    span.have = 0;
+    if (tile_hash_scan_chunk(c->fb_base, (size_t)c->width * c->native_bpp,
+                             c->native_bpp, c->width, c->height, g_tile_hashes,
+                             &c->tile_scan_cursor, AMIRFB_TILE_HASH_CHUNK_TILES,
+                             amirfb_tile_changed, &span) != 0) {
+        amirfb_tile_span_flush(&span);
+        g_amirfb_vsync_bump_pending = 1;
+        sent = 1;
+    }
+
+    /* Nothing new: leave the request pending and wait for the next wake-up
+     * (client bytes or a dirty signal) rather than answer with an
+     * empty/wasted update. */
+    if (sent)
+        c->pending_request = 0;
 }
 
 static void on_update_request(void *ctx, int incremental, uint16_t x,
@@ -1975,6 +2072,8 @@ static int serve_connection(int fd)
     c.pending_request     = 0;
     c.pending_incremental = 0;
     c.first_update_pending = 1;
+    c.clut_generation_sent = 0;
+    c.copied_x1            = 0;
     c.cursor_generation_sent = 0;
     c.showing_splash       = 0;
     c.cursor_supported     = 0;
@@ -2025,14 +2124,8 @@ static int serve_connection(int fd)
      * framebuffer) before a single byte of this connection's own request
      * loop could run -- live-measured at 9.26 seconds for 800x600 under
      * Copperline, which is what actually made every new connection look
-     * hung/refused. Unnecessary: first_update_pending (below) already
-     * forces an unconditional full-frame resend that doesn't consult
-     * g_tile_hashes at all, so nothing here needs the baseline to be
-     * fresh before that first frame goes out. Resetting tile_scan_cursor
-     * to 0 just means the periodic chunked scan in the loop below starts
-     * its next sweep from the top -- the same eventual re-priming, just
-     * spread across many small, non-blocking steps instead of one giant
-     * one, and never gating this connection's own responsiveness on it. */
+     * hung/refused. Unnecessary: the first full frame records every tile
+     * as it goes out, and nothing consults g_tile_hashes before then. */
     dirty_queue_init(&g_dirty_queue);
     c.tile_scan_cursor = 0;
 
@@ -2046,11 +2139,8 @@ static int serve_connection(int fd)
         FD_SET(fd, &readfds);
 
         /* This bounds how promptly we react when NEITHER the socket nor
-         * the dirty signal has anything for us. It is NOT what paces the
-         * tile-hash scan below (issue #54/#66: the scan runs a small,
-         * bounded chunk every single iteration unconditionally, not on a
-         * timer) -- AMIRFB_TILE_HASH_INTERVAL_US just happens to also be
-         * a reasonable idle-wakeup value for this unrelated purpose. */
+         * the dirty signal has anything for us, which includes the next
+         * chunk of the tile-hash scan on an otherwise idle screen. */
         tv.tv_secs = 0;
         tv.tv_micro = AMIRFB_TILE_HASH_INTERVAL_US;
 
@@ -2085,12 +2175,9 @@ static int serve_connection(int fd)
 
         /* Checked every wake-up, independent of what caused it: a mode
          * switch is asynchronous to both client bytes and the dirty
-         * signal. Must run before the timeout-driven tile-hash scan below
-         * -- that scan always reads the live (possibly just-changed)
-         * g_amirfb_active_geometry, so re-priming the hash baseline here
-         * first is what stops it from comparing new-geometry tiles
-         * against an old-geometry baseline (which would misreport
-         * everywhere as changed). See amirfb_handle_mode_switch (issue #13). */
+         * signal. Must run before amirfb_try_send_update below, which
+         * reads the framebuffer with the geometry this updates (issue
+         * #13). */
         if (amirfb_handle_mode_switch(&c, &sess) < 0)
             break;
 
@@ -2099,87 +2186,10 @@ static int serve_connection(int fd)
          * geometry, amirfb_handle_mode_switch above already announced the
          * resize and sent a real full frame (clearing showing_splash). If
          * it's the SAME geometry as the splash (the default 800x600), that
-         * returned early, so drop the splash here: re-prime the tile-hash
-         * baseline to the now-real content and clear the dirty queue (so
-         * the client gets ONE clean full frame, not the splash followed by
-         * a scatter of incremental dirty rects racing against it), then
-         * resend. */
+         * returned early, so drop the splash here. */
         if (c.showing_splash && g_amirfb_board_active) {
-            dirty_queue_init(&g_dirty_queue);
-            tile_hash_scan(c.fb_base, (size_t)c.width * c.native_bpp,
-                          c.native_bpp, c.width, c.height, g_tile_hashes,
-                          NULL, NULL);
-            c.tile_scan_cursor = 0;  /* issue #66: baseline just got fully re-primed */
+            c.tile_scan_cursor = 0;
             amirfb_send_full_frame(&c);   /* board_active -> real content, clears flag */
-        }
-
-        /* Tile-hash scan for direct CPU writes under LockBitMap, which no
-         * render-vector hook can observe at all (confirmed live: opening
-         * a Workbench menu renders correctly into the shadow buffer but
-         * produces zero hook records for it -- issue #10). Pushes
-         * discovered changes straight into g_dirty_queue; no Signal()
-         * needed since amirfb_try_send_update() runs right below in this
-         * same iteration.
-         *
-         * issue #66: this used to be gated on real elapsed time (issue
-         * #54: a fixed AMIRFB_TILE_HASH_INTERVAL_US between full sweeps,
-         * checked every iteration regardless of what woke it, replacing
-         * an even older "only if this iteration had nothing else to do"
-         * gate that starved it under a continuously-polling client).
-         * That whole approach assumed a full sweep was quick -- it isn't:
-         * live-measured at 9.26 seconds for 800x600 under Copperline, a
-         * single CPU-bound tile_hash_scan() call that long freezes this
-         * connection's entire request/dirty-signal handling (and, since
-         * this server only ever serves one client at a time, blocks any
-         * new connection from being accepted too) for the whole sweep,
-         * every single time the interval elapsed -- effectively
-         * permanently, for the lifetime of any session. Fixed by
-         * replacing the periodic FULL sweep with a small, bounded chunk
-         * every iteration via tile_hash_scan_chunk() (see
-         * AMIRFB_TILE_HASH_CHUNK_TILES below): total work per full sweep
-         * is unchanged, but it's now spread across many WaitSelect
-         * cycles instead of stalling one of them for the entire sweep,
-         * so this connection (and the listener) stay responsive
-         * throughout. c.tile_scan_cursor tracks progress and is reset to
-         * 0 wherever geometry changes (connect, mode switch, splash
-         * clear) since a stale cursor indexes the previous width's tile
-         * grid.
-         *
-         * Uses c->width/c->height -- NOT a fresh g_amirfb_active_geometry
-         * read -- deliberately, and this one took several rounds to find
-         * (issue #28): even after the geometry read itself became a single
-         * atomic load (no more torn width/height pairs), this call site
-         * still independently re-read the *global* here, one full loop
-         * iteration after amirfb_handle_mode_switch() above already took
-         * its own independent snapshot of the same global earlier in this
-         * same iteration. If the producer updates the geometry in the
-         * narrow gap between those two reads, handle_mode_switch's
-         * snapshot is the OLD size (so it sees no change, announces
-         * nothing, c->width/height stay at the old size) while this scan's
-         * later snapshot is the NEW size -- scanning and pushing dirty
-         * tiles shaped for the new geometry one full iteration before the
-         * client has been told about it. That is exactly the "rect exceeds
-         * the last-announced desktop size" condition a real client reports
-         * as a decode error, just one iteration ahead of the mode-switch
-         * announcement instead of after it -- indistinguishable from the
-         * bugs already fixed here without tracing the exact iteration it
-         * happened on. Using c->width/c->height instead is safe by
-         * construction: amirfb_handle_mode_switch() always runs first in
-         * this same iteration and updates it to match any detected switch
-         * before this line ever executes, so it can never be newer than
-         * what has actually been announced. */
-        {
-            /* issue #75: adjacent changed tiles merge into spans before
-             * being pushed -- see amirfb_tile_changed/amirfb_tile_span_
-             * flush. Fresh accumulator per chunk call, flushed right
-             * after, so a span never outlives the loop iteration that
-             * built it. */
-            struct amirfb_tile_span span = { 0, 0, 0, 0, 0 };
-            tile_hash_scan_chunk(c.fb_base, (size_t)c.width * c.native_bpp,
-                                 c.native_bpp, c.width, c.height, g_tile_hashes,
-                                 &c.tile_scan_cursor, AMIRFB_TILE_HASH_CHUNK_TILES,
-                                 amirfb_tile_changed, &span);
-            amirfb_tile_span_flush(&span);
         }
 
         /* issue #30: cursor changes are pushed unsolicited (like the

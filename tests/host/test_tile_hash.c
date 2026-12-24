@@ -347,6 +347,65 @@ static void test_solid_colour_changes_detected(void)
     CHECK(missed == 0);
 }
 
+/* Only the tiles a rect touches are checked, whole tiles are reported,
+ * and everything else keeps its old hash. */
+static void test_check_rect(void)
+{
+    static uint8_t fb[FB_H * FB_STRIDE];
+    uint32_t hashes[4];
+    struct capture cap;
+    size_t n;
+
+    memset(fb, 0x21, sizeof(fb));
+    memset(hashes, 0, sizeof(hashes));
+    tile_hash_scan(fb, FB_STRIDE, 2, FB_W, FB_H, hashes, NULL, NULL);
+
+    set_pixel(fb, 5, 5, 0x1234);    /* tile (0,0) */
+    set_pixel(fb, 40, 5, 0x1234);   /* tile (1,0) */
+    set_pixel(fb, 5, 40, 0x1234);   /* tile (0,1) */
+
+    /* Ends exactly on the tile boundary: tile (1,0) is not touched. */
+    memset(&cap, 0, sizeof(cap));
+    n = tile_hash_check_rect(fb, FB_STRIDE, 2, FB_W, FB_H, hashes,
+                             30, 0, 2, 32, capture_changed, &cap);
+    CHECK(n == 1 && cap.count == 1);
+    CHECK(cap.x[0] == 0 && cap.y[0] == 0 && cap.w[0] == 32 && cap.h[0] == 32);
+
+    /* One pixel in each of the four tiles; (0,0) is already recorded. */
+    memset(&cap, 0, sizeof(cap));
+    n = tile_hash_check_rect(fb, FB_STRIDE, 2, FB_W, FB_H, hashes,
+                             31, 31, 2, 2, capture_changed, &cap);
+    CHECK(n == 2 && cap.count == 2);
+    CHECK(cap.x[0] == 32 && cap.y[0] == 0);
+    CHECK(cap.x[1] == 0 && cap.y[1] == 32);
+
+    CHECK(tile_hash_check_rect(fb, FB_STRIDE, 2, FB_W, FB_H, hashes,
+                               0, 0, FB_W, FB_H, NULL, NULL) == 0);
+    set_pixel(fb, 5, 5, 0x4321);
+    CHECK(tile_hash_check_rect(fb, FB_STRIDE, 2, FB_W, FB_H, hashes,
+                               0, 0, 0, 5, NULL, NULL) == 0);
+}
+
+/* Forgotten tiles report a change even though their content is the same. */
+static void test_forget_rect(void)
+{
+    static uint8_t fb[FB_H * FB_STRIDE];
+    uint32_t hashes[4];
+    struct capture cap;
+
+    memset(hashes, 0, sizeof(hashes));
+    tile_hash_scan(fb, FB_STRIDE, 2, FB_W, FB_H, hashes, NULL, NULL);
+    CHECK(hashes[0] != TILE_HASH_UNKNOWN);
+
+    tile_hash_forget_rect(FB_W, hashes, 32, 31, 1, 2);
+    CHECK(hashes[0] != TILE_HASH_UNKNOWN && hashes[2] != TILE_HASH_UNKNOWN);
+    memset(&cap, 0, sizeof(cap));
+    CHECK(tile_hash_scan(fb, FB_STRIDE, 2, FB_W, FB_H, hashes,
+                         capture_changed, &cap) == 2);
+    CHECK(cap.x[0] == 32 && cap.y[0] == 0);
+    CHECK(cap.x[1] == 32 && cap.y[1] == 32);
+}
+
 int main(void)
 {
     test_tile_count_math();
@@ -361,6 +420,8 @@ int main(void)
     test_clut_bytespp_right_half_change();
     test_unaligned_and_tail_bytes();
     test_solid_colour_changes_detected();
+    test_check_rect();
+    test_forget_rect();
 
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

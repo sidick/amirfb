@@ -50,10 +50,21 @@ static UWORD harness_pixel(int x, int y)
  * real screen changes reach the server. */
 #define REGION_A_X 16
 #define REGION_A_Y 32
-#define REGION_B_X 200
-#define REGION_B_Y 100
-#define REGION_W   48
+#define REGION_B_X 192   /* whole 32x32 tiles, so it can go out as RRE */
+#define REGION_B_Y 96
+#define REGION_W   64
 #define REGION_H   32
+
+/* Two more that are drawn once through the hook path, then put back to the
+ * pattern before the server gets to run -- so what the records describe is
+ * already gone, and the client must end up with the pattern. Region C is
+ * filled, region D is blitted from COPY_SRC. */
+#define REGION_C_X 16
+#define REGION_C_Y 150
+#define REGION_D_X 200
+#define REGION_D_Y 150
+#define COPY_SRC_X 100
+#define COPY_SRC_Y 10
 
 static void put_pixel(int x, int y, UWORD v)
 {
@@ -86,12 +97,46 @@ static void fill_region(int rx, int ry, UWORD colour)
             put_pixel(x, y, colour);
 }
 
+/* Copies a region's worth of pattern from (sx, sy). */
+static void pattern_region(int rx, int ry, int sx, int sy)
+{
+    int x, y;
+
+    for (y = 0; y < REGION_H; y++)
+        for (x = 0; x < REGION_W; x++)
+            put_pixel(rx + x, ry + y, harness_pixel(sx + x, sy + y));
+}
+
+static void undone_ops(void)
+{
+    dirty_rec rec;
+
+    rec.w = REGION_W;    rec.h = REGION_H;
+    rec.src_x = COPY_SRC_X;
+    rec.src_y = COPY_SRC_Y;
+    rec.color = 0xF800;
+
+    Forbid();
+    fill_region(REGION_C_X, REGION_C_Y, 0xF800);
+    rec.x = REGION_C_X;  rec.y = REGION_C_Y;
+    rec.op = DIRTY_OP_FILLRECT;
+    AmirfbServerPushDirty(&rec);
+    pattern_region(REGION_C_X, REGION_C_Y, REGION_C_X, REGION_C_Y);
+
+    pattern_region(REGION_D_X, REGION_D_Y, COPY_SRC_X, COPY_SRC_Y);
+    rec.x = REGION_D_X;  rec.y = REGION_D_Y;
+    rec.op = DIRTY_OP_COPYRECT;
+    AmirfbServerPushDirty(&rec);
+    pattern_region(REGION_D_X, REGION_D_Y, REGION_D_X, REGION_D_Y);
+    Permit();
+}
+
 static void mutator(void)
 {
     static const UWORD colour_a[2] = { 0xF800, 0x07E0 };
     static const UWORD colour_b[2] = { 0x001F, 0xFFFF };
     int state = 0;
-    BOOL palette_changed = FALSE;
+    BOOL palette_changed = FALSE, undone = FALSE;
 
     while (g_amirfb_vsync_generation == 0)
         Delay(5);
@@ -114,6 +159,12 @@ static void mutator(void)
             rec.w = HARNESS_W;  rec.h = HARNESS_H;
             rec.op = DIRTY_OP_PALETTE;
             AmirfbServerPushDirty(&rec);
+        }
+        /* Not in the palette's cycle: that sends a full frame, which would
+         * hide a record sent wrongly. */
+        if (state == 1 && !undone) {
+            undone = TRUE;
+            undone_ops();
         }
         state ^= 1;
     }

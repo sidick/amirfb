@@ -24,8 +24,8 @@ import rfb_client  # noqa: E402
 W, H = 320, 200
 # Must match server_harness.c.
 REGION_A = (16, 32)
-REGION_B = (200, 100)
-REGION_W, REGION_H = 48, 32
+REGION_B = (192, 96)
+REGION_W, REGION_H = 64, 32
 COLOURS_A = (0xF800, 0x07E0)
 COLOURS_B = (0x001F, 0xFFFF)
 
@@ -97,7 +97,9 @@ def connect_when_up(port, proc, timeout=30):
         if proc.poll() is not None:
             return None
         try:
-            return rfb_client.Session(host="127.0.0.1", port=port)
+            return rfb_client.Session(host="127.0.0.1", port=port, encodings=(
+                rfb_client.ENC_COPYRECT, rfb_client.ENC_RRE,
+                rfb_client.ENC_HEXTILE, rfb_client.ENC_RAW))
         except OSError:
             time.sleep(0.3)
     return None
@@ -141,29 +143,47 @@ def run(volamos, harness, clut):
 
             # 2. Both mutating regions must arrive through incremental
             # updates: A via the hook (dirty-queue) path, B via the
-            # tile-hash scan only.
+            # tile-hash scan only. The fill and blit that are undone at
+            # once (regions C and D) must leave no trace, however the
+            # server chose to send them.
             deadline = time.time() + 30
             states = {"A": None, "B": None}
+            kinds = set()
+            stray = None
+            corner_resent = 0
             while time.time() < deadline:
                 s.sock.settimeout(5)
                 s.request_update(incremental=True)
                 try:
-                    s.read_update()
+                    rects = s.read_update()
                 except socket.timeout:
                     continue
+                kinds.update(r["kind"] for r in rects)
+                corner_resent += any(r["x"] == 0 and r["y"] == 0 for r in rects)
                 states["A"] = region_state(s.img, REGION_A, COLOURS_A)
                 states["B"] = region_state(s.img, REGION_B, COLOURS_B)
-                if states["A"] in (0, 1) and states["B"] in (0, 1):
-                    break
+                if (states["A"] in (0, 1) and states["B"] in (0, 1) and
+                        kinds >= {"copyrect", "rre", "hextile"}):
+                    stray = stray_pixels(s.img)
+                    if not stray:
+                        break
             print(f"after incremental updates: region A={states['A']} "
                   f"(hook path), region B={states['B']} (tile-hash path)")
             for name in ("A", "B"):
                 if states[name] not in (0, 1):
                     failures.append(f"region {name} never updated cleanly "
                                     f"(last state {states[name]!r})")
-            stray = stray_pixels(s.img)
+            print(f"encodings used: {', '.join(sorted(kinds))}; "
+                  f"{stray} stale pixels outside the regions")
             if stray:
                 failures.append(f"{stray} pixels outside the regions changed")
+            for kind in ("copyrect", "rre", "hextile"):
+                if kind not in kinds:
+                    failures.append(f"no {kind} rect was sent")
+            # Nothing ever draws in the top-left tile, so only the palette
+            # change may send it again.
+            if corner_resent > (1 if clut else 0):
+                failures.append(f"unchanged corner sent {corner_resent} times")
             s.close()
     finally:
         proc.terminate()

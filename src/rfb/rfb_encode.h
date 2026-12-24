@@ -133,6 +133,13 @@ size_t rfb_encode_hextile_clut(uint8_t *out, const uint8_t *fb, size_t stride,
                                uint16_t x, uint16_t y, uint16_t w, uint16_t h,
                                const rfb_pixfmt *dst, const uint32_t lut[256]);
 
+/* Non-zero if every pixel of a non-empty framebuffer rect is the same
+ * native value, stored in *colour. May answer 0 for a solid rect whose
+ * rows aren't whole longwords. */
+int rfb_rect_is_solid(const uint8_t *fb, size_t stride,
+                      uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                      int is_clut, uint16_t *colour);
+
 /* ExtendedDesktopSize pseudo-encoding (issue #13; TigerVNC/RealVNC
  * extension, not RFC 6143 itself -- see rfb_proto.h). Single-screen only
  * (this driver never presents more than one Amiga screen): the rect
