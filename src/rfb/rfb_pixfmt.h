@@ -48,14 +48,45 @@ int rfb_pixfmt_is_r5g6b5(const rfb_pixfmt *pf);
  * (true_colour == 0) are not supported and convert to 0. */
 uint32_t rfb_pixfmt_convert_pixel(uint16_t src_r5g6b5, const rfb_pixfmt *dst);
 
-/* The same conversion for many single pixels of one format: call
- * rfb_pixfmt_prepare(dst) once, then rfb_pixfmt_convert_prepared() per
- * pixel. rfb_pixfmt_convert_pixel compares every field of dst with the
- * format its tables were built for on each call, which with real memory
- * latency costs several times the conversion itself. Any other conversion
- * to a different format in between needs a new prepare. */
+/* A pixel value in "wire order" is one whose big-endian bytes are dst's
+ * wire bytes: byte-swapped for a little-endian client, unchanged for a
+ * big-endian one. Storing it is then one rfb_put_u16/u32 for every client.
+ * The conversion is its own inverse. */
+uint32_t rfb_pixfmt_wire_order(uint32_t v, const rfb_pixfmt *dst);
+
+/* Store a wire-order pixel of `bytespp` bytes. Returns the next free byte. */
+static inline uint8_t *rfb_pixfmt_put_wire(uint8_t *o, uint32_t wire,
+                                           size_t bytespp)
+{
+    if (bytespp == 4)
+        rfb_put_u32(o, wire);
+    else if (bytespp == 2)
+        rfb_put_u16(o, (uint16_t)wire);
+    else
+        *o = (uint8_t)wire;
+    return o + bytespp;
+}
+
+/* rfb_pixfmt_convert_pixel for many pixels of one format, giving wire-order
+ * values: call rfb_pixfmt_prepare(dst) once, then
+ * rfb_pixfmt_convert_prepared() per pixel. rfb_pixfmt_convert_pixel
+ * compares every field of dst with the format its tables were built for on
+ * each call, which with real memory latency costs several times the
+ * conversion itself. Any other conversion to a different format in between
+ * needs a new prepare. */
+typedef struct rfb_pixfmt_tables {
+    uint32_t r[32], g[64], b[32];
+} rfb_pixfmt_tables;
+extern rfb_pixfmt_tables g_rfb_pixfmt_tables;   /* for the inline below only */
+
 void rfb_pixfmt_prepare(const rfb_pixfmt *dst);
-uint32_t rfb_pixfmt_convert_prepared(uint16_t src_r5g6b5);
+
+static inline uint32_t rfb_pixfmt_convert_prepared(uint16_t src_r5g6b5)
+{
+    return g_rfb_pixfmt_tables.r[src_r5g6b5 >> 11] |
+           g_rfb_pixfmt_tables.g[(src_r5g6b5 >> 5) & 0x3Fu] |
+           g_rfb_pixfmt_tables.b[src_r5g6b5 & 0x1Fu];
+}
 
 /* Pack an already-converted pixel value into dst's wire bytes (bpp and
  * endianness). o must hold rfb_pixfmt_bytespp(dst) bytes. Split out from
@@ -95,7 +126,8 @@ uint32_t rfb_pixfmt_convert_clut_pixel(uint8_t index, const uint8_t clut[][3],
  * divisions -- the same memoisation already applied to the R5G6B5 path
  * (see rebuild_pixfmt_lut in rfb_pixfmt.c), but keyed per palette, so
  * the CALLER owns invalidation (rebuild when the palette or the client
- * format changes) rather than this module guessing at it. */
+ * format changes) rather than this module guessing at it. Entries are in
+ * wire order (see rfb_pixfmt_wire_order). */
 void rfb_pixfmt_build_clut_lut(const uint8_t clut[][3], const rfb_pixfmt *dst,
                                uint32_t lut[256]);
 

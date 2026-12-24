@@ -123,10 +123,11 @@ size_t rfb_encode_cursor(uint8_t *out, uint16_t hotspot_x, uint16_t hotspot_y,
 static size_t hex_put_colour(uint8_t *out, uint16_t px, const rfb_pixfmt *dst,
                              const uint32_t *lut)
 {
-    uint32_t v = lut ? lut[px] : rfb_pixfmt_convert_prepared(px);
+    size_t bytespp = rfb_pixfmt_bytespp(dst);
 
-    rfb_pixfmt_pack_pixel(v, dst, out);
-    return rfb_pixfmt_bytespp(dst);
+    rfb_pixfmt_put_wire(out, lut ? lut[px] : rfb_pixfmt_convert_prepared(px),
+                        bytespp);
+    return bytespp;
 }
 
 /* True if every pixel of the tile is the same colour, stored in *colour.

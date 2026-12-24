@@ -193,6 +193,27 @@ static void test_convert_row_specialised(void)
         rfb_pixfmt_convert_row(src, 257, &fmts[f], got);
         CHECK(memcmp(got, want, 257 * bytespp) == 0);
     }
+
+    /* Rows are converted a pair at a time, reusing a repeated pair: every
+     * short length, over runs that start and end anywhere in a pair. */
+    for (i = 0; i < 257; i++)
+        rfb_put_u16(src + i * 2, (i / 3) % 4 == 0 ? 0xF81F : (i / 5) & 1 ? 0x1234 : 0xFFFF);
+    for (f = 0; f < 5; f++) {
+        size_t bytespp = rfb_pixfmt_bytespp(&fmts[f]);
+        size_t n;
+
+        for (i = 0; i < 257; i++)
+            rfb_pixfmt_pack_pixel(
+                rfb_pixfmt_convert_pixel(rfb_get_u16(src + i * 2), &fmts[f]),
+                &fmts[f], want + i * bytespp);
+
+        for (n = 0; n <= 40; n++) {
+            memset(got, 0xA5, sizeof(got));
+            rfb_pixfmt_convert_row(src + 2, n, &fmts[f], got);
+            CHECK(memcmp(got, want + bytespp, n * bytespp) == 0);
+            CHECK(got[n * bytespp] == 0xA5);
+        }
+    }
 }
 
 static void test_clut_convert(void)
@@ -258,8 +279,9 @@ static void test_clut_lut(void)
 
         rfb_pixfmt_build_clut_lut(clut, &fmts[f], lut);
         for (i = 0; i < 256; i++) {
-            CHECK(lut[i] == rfb_pixfmt_convert_clut_pixel((uint8_t)i, clut, &fmts[f]));
-            rfb_pixfmt_pack_pixel(lut[i], &fmts[f], want + i * bytespp);
+            uint32_t v = rfb_pixfmt_convert_clut_pixel((uint8_t)i, clut, &fmts[f]);
+            CHECK(rfb_pixfmt_wire_order(lut[i], &fmts[f]) == v);
+            rfb_pixfmt_pack_pixel(v, &fmts[f], want + i * bytespp);
         }
 
         rfb_pixfmt_convert_clut_row(src, 256, &fmts[f], lut, got);
