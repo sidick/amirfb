@@ -243,58 +243,67 @@ static void test_multi_colour_subencoding(void)
     check_roundtrip(fb, 16, 16, "multi-colour");
 }
 
-/* Regression test for a real bug (2026-07-27): the buffer-sizing formula
- * for amirfb_send_shadow_rect_hextile's fixed strip buffer (rfb_server.c's
- * AMIRFB_HEXTILE_TILE_WORST_CASE) undercounted a non-solid tile's true
- * worst case by exactly one byte -- it accounted for the subenc byte but
- * not the separate num-subrects byte hex_encode_tile also writes before
- * the runs. This test constructs an actual worst-case tile (every pixel
- * bar the background forms its own 1-pixel run -- 255 runs, the maximum
- * the one-byte count field can represent) and asserts the real encoded
- * size against the CORRECT formula, so a future re-introduction of the
- * off-by-one is caught here rather than only live, intermittently, as a
- * client-reported "Hextile out of bounds" disconnect (issue #28). */
-static void test_worst_case_tile_size(void)
+/* A 16x16 tile whose first `runs` pixels after the top-left one are all
+ * different (so each is its own subrect) and the rest background. */
+static void make_busy_tile(uint8_t *fb, int runs)
 {
-    uint8_t fb[16 * 16 * 2];
-    rfb_pixfmt native;
-    uint8_t out[RFB_RECT_HEADER_LEN + 2 + 2 + 255 * (2 + 2)];
-    uint16_t x, y;
-    size_t n, expect;
+    int i;
 
-    /* (0,0) is the background pixel by construction (hex_encode_tile
-     * always reads bg from the tile's top-left). Every other pixel gets
-     * a value unique across the whole tile, so no two pixels -- adjacent
-     * or otherwise -- ever share a colour: each of the remaining 255
-     * pixels is forced into its own single-pixel run. */
-    for (y = 0; y < 16; y++)
-        for (x = 0; x < 16; x++) {
-            uint16_t idx = (uint16_t)(y * 16 + x);
-            set_px(fb, 32, x, y, idx == 0 ? (uint16_t)0 : (uint16_t)(idx | 0x8000));
+    for (i = 0; i < 256; i++)
+        set_px(fb, 32, (uint16_t)(i % 16), (uint16_t)(i / 16),
+               i == 0 || i > runs ? (uint16_t)0 : (uint16_t)(i | 0x8000));
+}
+
+/* A tile goes out as Raw exactly when its subrects would take more bytes,
+ * at every client pixel size, and nothing is written past the documented
+ * worst case on the way to finding out (rfb_server.c's strip buffer was
+ * once a byte per tile short of that, issue #28). */
+static void test_busy_tile_goes_raw(void)
+{
+    static const uint8_t bpp[] = { 1, 2, 4 };
+    uint8_t fb[16 * 16 * 2];
+    uint8_t out[RFB_RECT_HEADER_LEN + 2 + 4 + 255 * (4 + 2) + 1];
+    size_t i;
+    int runs;
+
+    for (i = 0; i < sizeof(bpp); i++) {
+        size_t b = bpp[i], raw = 1 + 256 * b;
+        size_t room = RFB_RECT_HEADER_LEN + 2 + b + 255 * (b + 2);
+        rfb_pixfmt pf;
+
+        rfb_pixfmt_a8r8g8b8(&pf);
+        if (b == 2)
+            rfb_pixfmt_r5g6b5(&pf);
+        if (b == 1) {
+            pf.bits_per_pixel = pf.depth = 8;
+            pf.red_max = pf.green_max = 7; pf.blue_max = 3;
+            pf.red_shift = 0; pf.green_shift = 3; pf.blue_shift = 6;
         }
 
-    rfb_pixfmt_r5g6b5(&native);
-    n = rfb_encode_hextile(out, fb, 32, 0, 0, 16, 16, &native);
+        for (runs = 2; runs <= 255; runs++) {
+            size_t subrects = 1 + b + 1 + (size_t)runs * (b + 2);
+            size_t n;
 
-    /* subenc(1) + bg(bytespp) + num-subrects(1) + 255 * (colour(bytespp)
-     * + xy(1) + wh(1)) -- the two leading 1-byte fields are what the old
-     * formula collapsed into one. */
-    expect = RFB_RECT_HEADER_LEN + 1 + 2 + 1 + 255 * (2 + 1 + 1);
-    CHECK(n == expect);
-    CHECK(n <= sizeof(out));
-
-    {
-        uint8_t subenc = out[RFB_RECT_HEADER_LEN];
-        CHECK(subenc & HEX_SUBRECTS_COLOURED);
-        CHECK(!(subenc & HEX_FOREGROUND_SPEC));
-        CHECK(out[RFB_RECT_HEADER_LEN + 1 + 2] == 255);
+            make_busy_tile(fb, runs);
+            out[room] = 0xA5;
+            n = rfb_encode_hextile(out, fb, 32, 0, 0, 16, 16, &pf);
+            CHECK(n == RFB_RECT_HEADER_LEN + (subrects > raw ? raw : subrects));
+            CHECK(out[RFB_RECT_HEADER_LEN] ==
+                  (subrects > raw ? HEX_RAW
+                                  : (HEX_BACKGROUND_SPEC | HEX_ANY_SUBRECTS |
+                                     HEX_SUBRECTS_COLOURED)));
+            CHECK(out[room] == 0xA5);
+        }
     }
 
-    check_roundtrip(fb, 16, 16, "worst-case-255-runs");
+    for (runs = 2; runs <= 255; runs++) {
+        make_busy_tile(fb, runs);
+        check_roundtrip(fb, 16, 16, "busy-tile");
+    }
 }
 
 /* issue #74: the num-subrects byte is backpatched after the emit pass
- * (the old separate counting pass is gone). test_worst_case_tile_size
+ * (the old separate counting pass is gone). test_busy_tile_goes_raw
  * above already pins its position+value for the SubrectsColoured shape;
  * this pins the two-colour (ForegroundSpecified) shape, where the count
  * byte sits one pixel-field later (after bg AND fg) -- a backpatch
@@ -480,7 +489,7 @@ static void test_clut_tiles(void)
     for (i = 0; i < 256; i++)
         fb[i] = (uint8_t)i;
     CHECK(check_clut_roundtrip(fb, 16, 0, 0, 16, 16, "clut-worst-case") ==
-          RFB_RECT_HEADER_LEN + 1 + 2 + 1 + 255 * (2 + 2));
+          RFB_RECT_HEADER_LEN + 1 + 256 * 2);
 
     for (i = 0; i < 256; i++) {
         memset(fb, 7, sizeof(fb));
@@ -511,7 +520,7 @@ int main(void)
     test_solid_tile();
     test_two_colour_subencoding();
     test_multi_colour_subencoding();
-    test_worst_case_tile_size();
+    test_busy_tile_goes_raw();
     test_two_colour_count_byte_position();
     test_edge_clamping();
     test_full_screen_mixed();

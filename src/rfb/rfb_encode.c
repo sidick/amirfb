@@ -109,10 +109,7 @@ size_t rfb_encode_cursor(uint8_t *out, uint16_t hotspot_x, uint16_t hotspot_y,
     return n;
 }
 
-/* Hextile subencoding bits (RFC 6143 §7.7.4). RFB_HEXTILE_RAW is never
- * emitted by hex_encode_tile below (see its own comment for why a tile
- * can never need it as a subrect-count safety valve) -- named here
- * purely so the bit layout is documented in one place. */
+/* Hextile subencoding bits (RFC 6143 §7.7.4). */
 #define RFB_HEXTILE_RAW               0x01
 #define RFB_HEXTILE_BACKGROUND_SPEC   0x02
 #define RFB_HEXTILE_FOREGROUND_SPEC   0x04
@@ -202,10 +199,13 @@ int rfb_rect_is_solid(const uint8_t *fb, size_t stride,
  * Operates on `snap`, a frozen per-tile pixel snapshot (see
  * hex_encode_tile), not the live framebuffer -- see that function's
  * comment for why. `snap` is indexed row-major at exactly `tw` pixels
- * per row (the tile's own width, not the framebuffer's stride). */
+ * per row (the tile's own width, not the framebuffer's stride).
+ *
+ * Gives up at the end of any row that takes the output past `limit` bytes,
+ * and returns 0. A tile with nothing to emit isn't passed in. */
 static size_t hex_emit_runs(uint8_t *out, const uint16_t *snap, uint16_t tw, uint16_t th,
                             uint16_t bg, int coloured, const rfb_pixfmt *dst,
-                            const uint32_t *lut, size_t *run_count)
+                            const uint32_t *lut, size_t limit, size_t *run_count)
 {
     size_t n = 0;
     size_t count = 0;
@@ -235,8 +235,33 @@ static size_t hex_emit_runs(uint8_t *out, const uint16_t *snap, uint16_t tw, uin
             out[n++] = (uint8_t)((run_len - 1) << 4);
             count++;
         }
+        if (n > limit)
+            return 0;
     }
     *run_count = count;
+    return n;
+}
+
+/* A busy tile's pixels, for when its subrects would take more bytes. Reads
+ * the live framebuffer, which is safe here: each pixel is read once and
+ * nothing else in the tile describes it. */
+static size_t hex_encode_raw_tile(uint8_t *out, const uint8_t *row_ptr,
+                                  size_t stride, uint16_t tw, uint16_t th,
+                                  const rfb_pixfmt *dst, const uint32_t *lut)
+{
+    size_t row_bytes = (size_t)tw * rfb_pixfmt_bytespp(dst);
+    size_t n = 0;
+    uint16_t row;
+
+    out[n++] = RFB_HEXTILE_RAW;
+    for (row = 0; row < th; row++) {
+        if (lut)
+            rfb_pixfmt_convert_clut_row(row_ptr, tw, dst, lut, out + n);
+        else
+            rfb_pixfmt_convert_row(row_ptr, tw, dst, out + n);
+        n += row_bytes;
+        row_ptr += stride;
+    }
     return n;
 }
 
@@ -289,7 +314,8 @@ static size_t hex_encode_tile(uint8_t *out, const uint8_t *fb, size_t stride,
     uint16_t second = 0;
     uint16_t row, col;
     size_t src_bytespp = lut ? 1 : 2;
-    const uint8_t *fb_row = fb + (size_t)ty * stride + (size_t)tx * src_bytespp;
+    const uint8_t *fb_tile = fb + (size_t)ty * stride + (size_t)tx * src_bytespp;
+    const uint8_t *fb_row = fb_tile;
     size_t n = 0;
     size_t run_count;
 
@@ -343,7 +369,8 @@ classified:
 
     {
         uint8_t subenc = RFB_HEXTILE_BACKGROUND_SPEC | RFB_HEXTILE_ANY_SUBRECTS;
-        size_t count_pos;
+        size_t raw_len = 1 + (size_t)tw * th * rfb_pixfmt_bytespp(dst);
+        size_t count_pos, runs_len;
 
         if (two_colour)
             subenc |= RFB_HEXTILE_FOREGROUND_SPEC;
@@ -358,8 +385,13 @@ classified:
          * emit pass -- backpatched below (issue #74, replacing the old
          * separate hex_count_runs pass over the whole tile). */
         count_pos = n++;
-        n += hex_emit_runs(out + n, snapshot, tw, th, bg, !two_colour, dst,
-                           lut, &run_count);
+        runs_len = n < raw_len
+                 ? hex_emit_runs(out + n, snapshot, tw, th, bg, !two_colour,
+                                 dst, lut, raw_len - n, &run_count)
+                 : 0;
+        if (runs_len == 0)
+            return hex_encode_raw_tile(out, fb_tile, stride, tw, th, dst, lut);
+        n += runs_len;
         out[count_pos] = (uint8_t)run_count;
     }
     return n;
