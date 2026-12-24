@@ -4,6 +4,7 @@
  * No Amiga, no emulator -- pure data structure logic, run via `make test`.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "../../src/rfb/tile_hash.h"
@@ -406,6 +407,73 @@ static void test_forget_rect(void)
     CHECK(cap.x[1] == 32 && cap.y[1] == 32);
 }
 
+static int compare_hashes(const void *a, const void *b)
+{
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+
+    return x < y ? -1 : x > y;
+}
+
+static size_t count_collisions(uint32_t *seen, size_t n)
+{
+    size_t i, same = 0;
+
+    qsort(seen, n, sizeof(*seen), compare_hashes);
+    for (i = 1; i < n; i++)
+        same += seen[i] == seen[i - 1];
+    return same;
+}
+
+/* Two contents with one hash is a change the scan can miss for good, so
+ * the kinds of content a desktop is made of must not collide more than
+ * chance would (n*n / 2^33). A simpler mix has failed each of these: a
+ * rotate and xor on flat colours, and two accumulators joined by xor on
+ * patterns. */
+static void test_no_structured_collisions(void)
+{
+    static uint16_t px[32 * 32];
+    static uint32_t seen[65536];
+    uint8_t *fb = (uint8_t *)px;
+    size_t n;
+    uint32_t v;
+    int i;
+
+    /* Every flat colour. */
+    for (v = 0; v < 65536; v++) {
+        for (i = 0; i < 32 * 32; i++)
+            px[i] = (uint16_t)v;
+        seen[v] = 0;
+        tile_hash_scan(fb, 64, 2, 32, 32, &seen[v], NULL, NULL);
+    }
+    CHECK(count_collisions(seen, 65536) <= 2);
+
+    /* A checkerboard of black and every colour. */
+    for (v = 1; v < 65536; v++) {
+        for (i = 0; i < 32 * 32; i++)
+            px[i] = ((i ^ (i >> 5)) & 1) ? (uint16_t)v : 0;
+        seen[v] = 0;
+        tile_hash_scan(fb, 64, 2, 32, 32, &seen[v], NULL, NULL);
+    }
+    CHECK(count_collisions(seen + 1, 65535) <= 4);
+
+    /* One full-height bar at every position and width, and the same bars
+     * lying down: moves that keep the tile's content but not its place. */
+    n = 0;
+    for (v = 0; v < 2 * 32 * 32; v++) {
+        int at = (int)(v / 2 % 32), len = 1 + (int)(v / 64);
+
+        if (at + len > 32)
+            continue;
+        for (i = 0; i < 32 * 32; i++) {
+            int k = (v & 1) ? i % 32 : i / 32;
+            px[i] = (k >= at && k < at + len) ? 0xFFFF : 0x0000;
+        }
+        seen[n] = 0;
+        tile_hash_scan(fb, 64, 2, 32, 32, &seen[n++], NULL, NULL);
+    }
+    CHECK(count_collisions(seen, n) == 1);  /* the full tile, both ways up */
+}
+
 int main(void)
 {
     test_tile_count_math();
@@ -420,6 +488,7 @@ int main(void)
     test_clut_bytespp_right_half_change();
     test_unaligned_and_tail_bytes();
     test_solid_colour_changes_detected();
+    test_no_structured_collisions();
     test_check_rect();
     test_forget_rect();
 
