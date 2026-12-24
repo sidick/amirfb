@@ -124,7 +124,8 @@ unverified (issue #20).
 
 One process, one client at a time. The main loop is a single
 `WaitSelect()` blocking on: client socket readable, the dirty-queue Exec
-signal, or a 500 ms timeout that paces the tile-hash scan. Update policy:
+signal, or a timeout that paces the tile-hash scan: 500 ms, or 100 ms while
+no other task at the server's priority or above is ready to run. Update policy:
 the first request per connection, any non-incremental request and any
 palette change get a full frame; other requests are held pending until
 there is something the client doesn't have. The server keeps one hash per
