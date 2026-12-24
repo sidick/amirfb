@@ -76,7 +76,7 @@ size_t rfb_encode_cursor(uint8_t *out, uint16_t hotspot_x, uint16_t hotspot_y,
 /* Hextile (RFC 6143 §7.7.4): the workhorse tiled encoding for arbitrary
  * dirty regions (issue #9) -- unlike the other encoders here, this reads
  * directly from the native shadow framebuffer and converts internally
- * (rfb_pixfmt_convert_pixel/rfb_pixfmt_pack_pixel) per distinct colour
+ * (rfb_pixfmt_convert_prepared/rfb_pixfmt_put_wire) per colour change
  * it finds, the same shape as amirfb_send_shadow_rect's Raw path, since
  * this is meant as a smarter alternative for that same GENERIC/PALETTE
  * re-encode case -- not a single externally-known colour like FillRect's
@@ -106,16 +106,10 @@ size_t rfb_encode_cursor(uint8_t *out, uint16_t hotspot_x, uint16_t hotspot_y,
  *
  * Background is the tile's top-left pixel (O(1)), not a computed
  * statistical mode -- correctness never depends on optimal background
- * choice, and each tile does at most three O(tile_w*tile_h) passes
- * (snapshot, classification -- which exits early the moment a third
- * colour settles it -- and the run-emit pass, whose count byte is
- * backpatched rather than paying a fourth counting pass; issue #74),
- * never the O(n^2) an actual mode computation would cost, keeping this
- * cheap enough for real 68030-class hardware (this issue's own stated
+ * choice, and a tile is read once, or up to twice when it goes out as
+ * Raw, never the O(n^2) an actual mode computation would cost, keeping
+ * this cheap enough for real 68030-class hardware (this issue's own stated
  * concern: measure cost, fall back to Raw+RRE+CopyRect if too heavy).
- *
- * Solid tiles, the bulk of a typical desktop, skip even that: a longword
- * compare over the tile finds them before any snapshot is taken.
  *
  * No tile comes out longer than its Raw form, 1 + tile_w*tile_h*bytespp(dst)
  * bytes, but `out` needs more room than that: subrects are written there

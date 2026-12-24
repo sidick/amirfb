@@ -182,6 +182,38 @@ static void test_solid_tile(void)
     CHECK(n == RFB_RECT_HEADER_LEN + 1 + 2);
 }
 
+/* A tile whose rows aren't whole longwords can't take the longword solid
+ * check, but still has to come out as background only. */
+static void test_solid_narrow_tile(void)
+{
+    uint8_t fb[5 * 7 * 2];
+    uint16_t x, y;
+
+    for (y = 0; y < 7; y++)
+        for (x = 0; x < 5; x++)
+            set_px(fb, 10, x, y, 0x1234);
+
+    CHECK(check_roundtrip(fb, 5, 7, "solid-narrow") == RFB_RECT_HEADER_LEN + 1 + 2);
+}
+
+/* The encoder writes runs as two-colour until it meets a third colour,
+ * then rewrites them: try that at every position in the tile, with more
+ * and more runs already written. */
+static void test_late_third_colour(void)
+{
+    uint8_t fb[16 * 16 * 2];
+    uint16_t x, y, at;
+
+    for (at = 1; at < 256; at++) {
+        for (y = 0; y < 16; y++)
+            for (x = 0; x < 16; x++)
+                set_px(fb, 32, x, y,
+                       (y * 16 + x) == at ? (uint16_t)0x07E0
+                       : ((x + y * 3) % 7 == 1) ? (uint16_t)0xF800 : (uint16_t)0x001F);
+        check_roundtrip(fb, 16, 16, "late-third-colour");
+    }
+}
+
 static void test_two_colour_subencoding(void)
 {
     uint8_t fb[16 * 16 * 2];
@@ -518,6 +550,8 @@ static void test_clut_sub_rects(void)
 int main(void)
 {
     test_solid_tile();
+    test_solid_narrow_tile();
+    test_late_third_colour();
     test_two_colour_subencoding();
     test_multi_colour_subencoding();
     test_busy_tile_goes_raw();
