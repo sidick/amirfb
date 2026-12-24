@@ -1206,11 +1206,11 @@ static void amirfb_capture_active_geometry(struct BoardInfo *bi, struct RenderIn
  *      board, see above).
  *   2. A single-pass probe hash over the live MouseImageBuffer +
  *      MouseChunky (plus the dims/hotspot fields): one read pass, no
- *      writes, no staging copy -- same rotate-xor-plus-multiply shape and
- *      collision reasoning as tile_hash.c's issue-#72 hash (a colliding
- *      change just means the cursor updates on its NEXT change, never
- *      corruption). Only a probe mismatch pays for the full mask/pixel
- *      rebuild and the Disable()/Enable'd AmirfbServerUpdateCursor push.
+ *      writes, no staging copy -- a rotate-xor plus one multiply per
+ *      buffer, weaker than tile_hash.c's hash but with little at stake
+ *      (a colliding change just means the cursor updates on its NEXT
+ *      change, never corruption). Only a probe mismatch pays for the
+ *      full mask/pixel rebuild and the Disable()/Enable'd AmirfbServerUpdateCursor push.
  *
  * The probe hash replaces the old last_mask/last_pixels shadow copies and
  * their memcmps entirely (~3.3KB of BSS gone): the probe is a pure
