@@ -73,7 +73,7 @@ int rfb_pixfmt_read(rfb_pixfmt *pf, const uint8_t *in)
 
 size_t rfb_pixfmt_bytespp(const rfb_pixfmt *pf)
 {
-    return pf->bits_per_pixel / 8;
+    return pf->bits_per_pixel >> 3;
 }
 
 int rfb_pixfmt_is_r5g6b5(const rfb_pixfmt *pf)
@@ -105,14 +105,26 @@ int rfb_pixfmt_is_r5g6b5(const rfb_pixfmt *pf)
  * indexed loads and two ORs -- no variable-count shifts. That makes
  * the shifts part of the cache identity: two formats sharing maxes but
  * differing in shift layout (RGB vs BGR 32bpp, both max 255) must
- * rebuild, where the unbaked LUT could share entries between them. */
+ * rebuild, where the unbaked LUT could share entries between them. The
+ * entries are in wire order as well, so the pixel size and endianness
+ * belong to the identity too. */
+rfb_pixfmt_tables g_rfb_pixfmt_tables;
+
 static struct {
-    int valid;
-    int true_colour;
+    uint8_t valid;
+    uint8_t bits_per_pixel, big_endian, true_colour;
     uint16_t red_max, green_max, blue_max;
     uint8_t red_shift, green_shift, blue_shift;
-    uint32_t r[32], g[64], b[32];
-} g_pixfmt_lut;
+} g_pixfmt_lut;   /* the format g_rfb_pixfmt_tables was built for */
+
+uint32_t rfb_pixfmt_wire_order(uint32_t v, const rfb_pixfmt *dst)
+{
+    if (dst->big_endian || dst->bits_per_pixel == 8)
+        return v;
+    if (dst->bits_per_pixel == 16)
+        return ((v & 0xFFu) << 8) | ((v >> 8) & 0xFFu);
+    return (v << 24) | ((v & 0xFF00u) << 8) | ((v >> 8) & 0xFF00u) | (v >> 24);
+}
 
 static void rebuild_pixfmt_lut(const rfb_pixfmt *dst)
 {
@@ -123,15 +135,17 @@ static void rebuild_pixfmt_lut(const rfb_pixfmt *dst)
     int i;
 
     for (i = 0; i < 32; i++)
-        g_pixfmt_lut.r[i] = ((uint32_t)i * red_max / 31)
-                            << dst->red_shift;
+        g_rfb_pixfmt_tables.r[i] = rfb_pixfmt_wire_order(
+            ((uint32_t)i * red_max / 31) << dst->red_shift, dst);
     for (i = 0; i < 64; i++)
-        g_pixfmt_lut.g[i] = ((uint32_t)i * green_max / 63)
-                            << dst->green_shift;
+        g_rfb_pixfmt_tables.g[i] = rfb_pixfmt_wire_order(
+            ((uint32_t)i * green_max / 63) << dst->green_shift, dst);
     for (i = 0; i < 32; i++)
-        g_pixfmt_lut.b[i] = ((uint32_t)i * blue_max / 31)
-                            << dst->blue_shift;
+        g_rfb_pixfmt_tables.b[i] = rfb_pixfmt_wire_order(
+            ((uint32_t)i * blue_max / 31) << dst->blue_shift, dst);
     g_pixfmt_lut.valid       = 1;
+    g_pixfmt_lut.bits_per_pixel = dst->bits_per_pixel;
+    g_pixfmt_lut.big_endian  = dst->big_endian;
     g_pixfmt_lut.true_colour = dst->true_colour;
     g_pixfmt_lut.red_max     = dst->red_max;
     g_pixfmt_lut.green_max   = dst->green_max;
@@ -143,11 +157,14 @@ static void rebuild_pixfmt_lut(const rfb_pixfmt *dst)
 
 /* Rebuild the LUT if `dst` isn't what it currently describes. Callers on
  * per-pixel paths run this ONCE up front (issue #76) and then use
- * convert_pixel_nocheck below; standalone one-shot callers just use
+ * rfb_pixfmt_convert_prepared; standalone one-shot callers just use
  * rfb_pixfmt_convert_pixel, which still checks per call. */
-static void ensure_pixfmt_lut(const rfb_pixfmt *dst)
+void rfb_pixfmt_prepare(const rfb_pixfmt *dst)
 {
-    if (!g_pixfmt_lut.valid || g_pixfmt_lut.true_colour != dst->true_colour ||
+    if (!g_pixfmt_lut.valid ||
+        g_pixfmt_lut.bits_per_pixel != dst->bits_per_pixel ||
+        g_pixfmt_lut.big_endian != dst->big_endian ||
+        g_pixfmt_lut.true_colour != dst->true_colour ||
         g_pixfmt_lut.red_max != dst->red_max || g_pixfmt_lut.green_max != dst->green_max ||
         g_pixfmt_lut.blue_max != dst->blue_max ||
         g_pixfmt_lut.red_shift != dst->red_shift ||
@@ -156,30 +173,13 @@ static void ensure_pixfmt_lut(const rfb_pixfmt *dst)
         rebuild_pixfmt_lut(dst);
 }
 
-static uint32_t convert_pixel_nocheck(uint16_t src_r5g6b5)
-{
-    return g_pixfmt_lut.r[(src_r5g6b5 >> 11) & 0x1Fu] |
-           g_pixfmt_lut.g[(src_r5g6b5 >> 5)  & 0x3Fu] |
-           g_pixfmt_lut.b[ src_r5g6b5        & 0x1Fu];
-}
-
-void rfb_pixfmt_prepare(const rfb_pixfmt *dst)
-{
-    ensure_pixfmt_lut(dst);
-}
-
-uint32_t rfb_pixfmt_convert_prepared(uint16_t src_r5g6b5)
-{
-    return convert_pixel_nocheck(src_r5g6b5);
-}
-
 uint32_t rfb_pixfmt_convert_pixel(uint16_t src_r5g6b5, const rfb_pixfmt *dst)
 {
     if (!dst->true_colour)
         return 0;
 
-    ensure_pixfmt_lut(dst);
-    return convert_pixel_nocheck(src_r5g6b5);
+    rfb_pixfmt_prepare(dst);
+    return rfb_pixfmt_wire_order(rfb_pixfmt_convert_prepared(src_r5g6b5), dst);
 }
 
 uint32_t rfb_pixfmt_convert_clut_pixel(uint8_t index, const uint8_t clut[][3],
@@ -207,45 +207,28 @@ void rfb_pixfmt_build_clut_lut(const uint8_t clut[][3], const rfb_pixfmt *dst,
 {
     size_t i;
     for (i = 0; i < 256; i++)
-        lut[i] = rfb_pixfmt_convert_clut_pixel((uint8_t)i, clut, dst);
+        lut[i] = rfb_pixfmt_wire_order(
+            rfb_pixfmt_convert_clut_pixel((uint8_t)i, clut, dst), dst);
 }
 
 void rfb_pixfmt_convert_clut_row(const uint8_t *src, size_t npixels,
                                  const rfb_pixfmt *dst, const uint32_t lut[256],
                                  uint8_t *out)
 {
-    size_t i;
+    const uint8_t *end = src + npixels;
 
     switch (rfb_pixfmt_bytespp(dst)) {
     case 1:
-        for (i = 0; i < npixels; i++)
-            out[i] = (uint8_t)lut[src[i]];
+        while (src != end)
+            *out++ = (uint8_t)lut[*src++];
         break;
     case 2:
-        if (dst->big_endian) {
-            for (i = 0; i < npixels; i++)
-                rfb_put_u16(out + i * 2, (uint16_t)lut[src[i]]);
-        } else {
-            for (i = 0; i < npixels; i++) {
-                uint32_t v = lut[src[i]];
-                out[i * 2]     = (uint8_t)v;
-                out[i * 2 + 1] = (uint8_t)(v >> 8);
-            }
-        }
+        for (; src != end; out += 2)
+            rfb_put_u16(out, (uint16_t)lut[*src++]);
         break;
     default: /* 4 */
-        if (dst->big_endian) {
-            for (i = 0; i < npixels; i++)
-                rfb_put_u32(out + i * 4, lut[src[i]]);
-        } else {
-            for (i = 0; i < npixels; i++) {
-                uint32_t v = lut[src[i]];
-                out[i * 4]     = (uint8_t)v;
-                out[i * 4 + 1] = (uint8_t)(v >> 8);
-                out[i * 4 + 2] = (uint8_t)(v >> 16);
-                out[i * 4 + 3] = (uint8_t)(v >> 24);
-            }
-        }
+        for (; src != end; out += 4)
+            rfb_put_u32(out, lut[*src++]);
         break;
     }
 }
@@ -270,59 +253,60 @@ void rfb_pixfmt_pack_pixel(uint32_t v, const rfb_pixfmt *dst, uint8_t *o)
     }
 }
 
-/* issue #76: the LUT validity check runs once per row (not per pixel)
- * and the bytespp/endianness dispatch is hoisted out of the loop, same
- * shape as rfb_pixfmt_convert_clut_row -- with the shifts baked into
- * the LUT (rebuild_pixfmt_lut above), per-pixel work is one source
- * load, three indexed loads, two ORs, and the packed store (a native
- * move.w/move.l on the m68k build, see rfb_types.h). */
+/* Converts npairs pairs of pixels, each pair read as one longword. Most
+ * pairs repeat the one before (flat areas, dithers), and comparing is far
+ * cheaper than two conversions. Inlined with a constant bytespp for each
+ * pixel size, so the store is a single move. */
+static inline void convert_pairs(const uint8_t *src, size_t npairs,
+                                 uint8_t *out, size_t bytespp)
+{
+    uint32_t last = ~rfb_get_u32(src);
+    uint32_t left = 0, right = 0;
+
+    do {
+        uint32_t pair = rfb_get_u32(src);
+
+        if (pair != last) {
+            last = pair;
+            left = rfb_pixfmt_convert_prepared((uint16_t)(pair >> 16));
+            right = (uint16_t)pair == (uint16_t)(pair >> 16)
+                  ? left : rfb_pixfmt_convert_prepared((uint16_t)pair);
+        }
+        out = rfb_pixfmt_put_wire(out, left, bytespp);
+        out = rfb_pixfmt_put_wire(out, right, bytespp);
+        src += 4;
+    } while (--npairs);
+}
+
+/* issue #76: the LUT validity check runs once per row (not per pixel) and
+ * the pixel size dispatch is hoisted out of the loop. */
 void rfb_pixfmt_convert_row(const uint8_t *src, size_t npixels,
                             const rfb_pixfmt *dst, uint8_t *out)
 {
-    size_t i;
+    size_t bytespp = rfb_pixfmt_bytespp(dst);
+    size_t npairs = npixels / 2;
 
     if (!dst->true_colour) {
         /* Same "colour-map clients unsupported, convert to 0" convention
          * as rfb_pixfmt_convert_pixel. */
-        memset(out, 0, npixels * rfb_pixfmt_bytespp(dst));
+        memset(out, 0, npixels * bytespp);
         return;
     }
 
-    ensure_pixfmt_lut(dst);
+    rfb_pixfmt_prepare(dst);
 
-    switch (rfb_pixfmt_bytespp(dst)) {
-    case 1:
-        for (i = 0; i < npixels; i++)
-            out[i] = (uint8_t)convert_pixel_nocheck(rfb_get_u16(src + i * 2));
-        break;
-    case 2:
-        if (dst->big_endian) {
-            for (i = 0; i < npixels; i++)
-                rfb_put_u16(out + i * 2,
-                            (uint16_t)convert_pixel_nocheck(rfb_get_u16(src + i * 2)));
-        } else {
-            for (i = 0; i < npixels; i++) {
-                uint32_t v = convert_pixel_nocheck(rfb_get_u16(src + i * 2));
-                out[i * 2]     = (uint8_t)v;
-                out[i * 2 + 1] = (uint8_t)(v >> 8);
-            }
-        }
-        break;
-    default: /* 4 */
-        if (dst->big_endian) {
-            for (i = 0; i < npixels; i++)
-                rfb_put_u32(out + i * 4,
-                            convert_pixel_nocheck(rfb_get_u16(src + i * 2)));
-        } else {
-            for (i = 0; i < npixels; i++) {
-                uint32_t v = convert_pixel_nocheck(rfb_get_u16(src + i * 2));
-                out[i * 4]     = (uint8_t)v;
-                out[i * 4 + 1] = (uint8_t)(v >> 8);
-                out[i * 4 + 2] = (uint8_t)(v >> 16);
-                out[i * 4 + 3] = (uint8_t)(v >> 24);
-            }
-        }
-        break;
+    if (npixels & 1)
+        rfb_pixfmt_put_wire(out + (npixels - 1) * bytespp,
+                            rfb_pixfmt_convert_prepared(
+                                rfb_get_u16(src + (npixels - 1) * 2)),
+                            bytespp);
+    if (npairs == 0)
+        return;
+
+    switch (bytespp) {
+    case 1:  convert_pairs(src, npairs, out, 1); break;
+    case 2:  convert_pairs(src, npairs, out, 2); break;
+    default: convert_pairs(src, npairs, out, 4); break;
     }
 }
 

@@ -1133,18 +1133,18 @@ static void amirfb_tile_span_flush(struct amirfb_tile_span *span)
         /* update header(4) + rect header + num-subrects(4) + up to 4
          * bytes/pixel. */
         uint8_t buf[4 + RFB_RECT_HEADER_LEN + 4 + 4];
-        uint32_t wire;
+        uint32_t value;
         size_t n;
 
         if (c->native_bpp == 1) {
             amirfb_refresh_clut_lut(&c->pixfmt);
-            wire = g_clut_lut[colour];
+            value = rfb_pixfmt_wire_order(g_clut_lut[colour], &c->pixfmt);
         } else {
-            wire = rfb_pixfmt_convert_pixel(colour, &c->pixfmt);
+            value = rfb_pixfmt_convert_pixel(colour, &c->pixfmt);
         }
         n = rfb_write_update_header(buf, 1);
         n += rfb_encode_rre_solid(buf + n, span->x, span->y, span->w, span->h,
-                                  wire, &c->pixfmt);
+                                  value, &c->pixfmt);
         sock_write(c, buf, n);
         return;
     }
