@@ -1017,7 +1017,8 @@ static void amirfb_send_full_frame(struct conn *c)
  *
  *   1. Discards anything queued against the OLD geometry, since the full
  *      frame about to be sent below is already a superset of it.
- *   2. Announces the new size via rfb_session_notify_resize(). Per
+ *   2. Announces the new size, if it changed, via
+ *      rfb_session_notify_resize(). Per
  *      docs/proposal.md, no rectangle at the old geometry may follow this
  *      announcement -- guaranteed by step 1 having already dropped
  *      anything stale, and by this function being called before
@@ -1074,11 +1075,13 @@ static int amirfb_handle_mode_switch(struct conn *c, rfb_session *sess)
      * from the top rather than resuming at a now-meaningless position. */
     c->tile_scan_cursor = 0;
 
-    /* A base-only switch (same w/h/bpp) must NOT announce a resize --
-     * there's no size change to tell the client about, and RFC 6143 has
-     * no "same-size resize" concept; the full frame below carries the
-     * new screen's content on its own. */
-    if (new_w != c->width || new_h != c->height || new_bpp != c->native_bpp) {
+    /* A switch that keeps the size (base and/or bpp only) must NOT
+     * announce a resize -- there's no size change to tell the client
+     * about, and RFC 6143 has no "same-size resize" concept; the full
+     * frame below carries the new screen's content on its own, already
+     * converted to the client's pixel format. Announcing it would also
+     * drop a client that can't resize, for a change it never sees. */
+    if (new_w != c->width || new_h != c->height) {
         if (rfb_session_notify_resize(sess, new_w, new_h) < 0)
             return -1;
     }
