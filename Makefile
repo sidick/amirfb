@@ -25,11 +25,8 @@ M68K_CC     ?= m68k-amigaos-gcc
 #   tools/amigacc m68k-amigaos-objdump -d build/amirfb_card.o
 M68K_CFLAGS ?= -std=c99 -O2 -Wall -mcpu=68020 -noixemul -fomit-frame-pointer -DRFB_NATIVE_BIG_ENDIAN -Iinclude/p96sdk -Isrc/rfb -I$(BUILD)
 
-# The three per-pixel/per-byte hot files (issue #76) get -O3 plus loop
-# unrolling on top -- measurably tighter inner loops on 68k gcc, at a
-# code-size cost only paid where the cycles actually go. Everything else
-# stays -O2 (protocol/control-path code gains nothing from the bloat).
-M68K_HOT_CFLAGS = $(M68K_CFLAGS) -O3 -funroll-loops
+# Everything is -O2, the per-pixel loops included: a 68020/030 has 256 bytes
+# of instruction cache, and -O3 or -funroll-loops grows those loops past it.
 
 # --- $VER: version string (AmigaOS convention: scanned straight out of the
 # binary by the Version/what commands, and doubles as the AUTOINIT
@@ -117,7 +114,7 @@ $(BUILD)/volamos/server_harness.o: tests/volamos/server_harness.c | $(BUILD)/.di
 	$(M68K_CC) $(M68K_CFLAGS) -c $< -o $@
 $(BUILD)/volamos/%.o: src/rfb/%.c | $(BUILD)/.dir
 	@mkdir -p $(BUILD)/volamos
-	$(M68K_CC) $(M68K_HOT_CFLAGS) -c $< -o $@
+	$(M68K_CC) $(M68K_CFLAGS) -c $< -o $@
 
 $(BUILD)/volamos/server_harness: $(VOLAMOS_OBJS)
 	$(M68K_CC) -noixemul -mcpu=68020 -o $@ $(VOLAMOS_OBJS) -ldebug
@@ -148,11 +145,11 @@ card: version-header | $(BUILD)/.dir
 	$(M68K_CC) $(M68K_CFLAGS) -c src/card/libstart.S -o $(BUILD)/libstart.o
 	$(M68K_CC) $(M68K_CFLAGS) -c src/amiga/rfb_server.c -o $(BUILD)/rfb_server.o
 	$(M68K_CC) $(M68K_CFLAGS) -fno-tree-loop-distribute-patterns -c src/card/libc_compat.c -o $(BUILD)/libc_compat.o
-	$(M68K_CC) $(M68K_HOT_CFLAGS) -c src/rfb/rfb_pixfmt.c -o $(BUILD)/rfb_pixfmt.o
-	$(M68K_CC) $(M68K_HOT_CFLAGS) -c src/rfb/rfb_encode.c -o $(BUILD)/rfb_encode.o
+	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/rfb_pixfmt.c -o $(BUILD)/rfb_pixfmt.o
+	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/rfb_encode.c -o $(BUILD)/rfb_encode.o
 	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/rfb_session.c -o $(BUILD)/rfb_session.o
 	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/dirty_queue.c -o $(BUILD)/dirty_queue.o
-	$(M68K_CC) $(M68K_HOT_CFLAGS) -c src/rfb/tile_hash.c -o $(BUILD)/tile_hash.o
+	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/tile_hash.c -o $(BUILD)/tile_hash.o
 	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/rfb_des.c -o $(BUILD)/rfb_des.o
 	$(M68K_CC) $(M68K_CFLAGS) -c src/rfb/rfb_splash.c -o $(BUILD)/rfb_splash.o
 	$(M68K_CC) $(LIBLDFLAGS) -Iinclude/p96sdk -o $(BUILD)/amirfb.card \

@@ -795,7 +795,7 @@ static void amirfb_send_shadow_rect(struct conn *c, uint16_t x, uint16_t y,
  * hex_encode_tile() in rfb_encode.c) is subenc(1) + bg-pixel(bytespp) +
  * num-subrects(1) + 255 * (colour(bytespp) + xy(1) + wh(1)) -- TWO leading
  * 1-byte fields (subenc, then separately the subrect count written right
- * before hex_emit_runs), not one. The old formula's leading "1" only
+ * before the subrects), not one. The old formula's leading "1" only
  * accounted for subenc and silently dropped the count byte. For
  * AMIRFB_HEXTILE_TILES_PER_ROW=64 (1024/16) that under-sized the static
  * `buf` below by up to 64 bytes whenever a row of tiles collectively hit
