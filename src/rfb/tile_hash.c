@@ -23,61 +23,104 @@ uint16_t tile_hash_tiles_down(uint16_t height)
     return (uint16_t)((height + TILE_HASH_TILE_SIZE - 1) / TILE_HASH_TILE_SIZE);
 }
 
-/* Folds one longword (or tail byte) into the hash with shifts and adds
- * only: a mulu.l alone is ~44 cycles on a 68030, more than all of this.
- * The multiply-by-33 (h += h << 5) carries low bits up and the right
- * shift brings high bits back down, so each input bit reaches the whole
- * word within a few longwords.
+/* Folds one longword (or tail byte) into the two running values: an add
+ * and a rotate into h, and h's sum into g. A mulu.l alone is ~44 cycles on
+ * a 68030; this is 13, including the fetch.
  *
- * This replaced a plain rotate-by-5-and-xor, which had a blind spot: a
- * flat R5G6B5 row is one repeated 16-bit pattern, and 16 rotations by 5
- * visit every bit offset once, so the row xored itself away. All 65536
- * solid tiles shared two hash values, and a CPU write that turned one
- * flat colour into another could go unnoticed for good. */
-#define TILE_HASH_MIX(h, v) do { \
-    (h) ^= (v); \
-    (h) += (h) << 5; \
-    (h) ^= (h) >> 7; \
+ * Neither value is enough alone. A flat R5G6B5 row is one repeated 16-bit
+ * pattern, and 16 rotations by 5 visit every bit offset once, so rotating
+ * alone cancels the row out: an earlier rotate-and-xor hash gave all 65536
+ * solid tiles two values between them, and a CPU write that turned one
+ * flat colour into another could go unnoticed for good. Summing every
+ * intermediate h keeps what the rotation cancels. The adds matter too:
+ * with an xor into h instead, colours still collide by the thousand. */
+#define TILE_HASH_MIX(h, g, v) do { \
+    (h) += (v); \
+    (h) = ((h) << 5) | ((h) >> 27); \
+    (g) += (h); \
 } while (0)
 
-/* TILE_HASH_MIX over longwords within each row, plus one mixing multiply
- * per row (issue #72): cheap shift/add steps per 4 bytes instead of one
- * multiply per byte.
+/* TILE_HASH_MIX over the 8 longwords at p, which it advances. GCC reorders
+ * the C version's adds into extra registers and moves, taking about a
+ * quarter longer on a 68030, in the driver's permanent background load.
+ * Eight steps is where unrolling stops paying: the loop has to stay small
+ * in a 256-byte instruction cache. */
+#ifdef __m68k__
+#define TILE_HASH_STEP "add.l (%0)+,%1\n\trol.l #5,%1\n\tadd.l %1,%2\n\t"
+#define TILE_HASH_MIX8(h, g, p) \
+    __asm__(TILE_HASH_STEP TILE_HASH_STEP TILE_HASH_STEP TILE_HASH_STEP \
+            TILE_HASH_STEP TILE_HASH_STEP TILE_HASH_STEP TILE_HASH_STEP \
+            : "+a" (p), "+d" (h), "+d" (g) : : "cc", "memory")
+#else
+#define TILE_HASH_MIX8(h, g, p) do { \
+    int step; \
+    for (step = 0; step < 8; step++) \
+        TILE_HASH_MIX(h, g, *(p)++); \
+} while (0)
+#endif
+
+/* hash_tile for longword-aligned rows of `blocks` whole 8-longword blocks,
+ * `skip` bytes apart: every full-width tile, so nearly all of the scan.
  *
- * The longword fast path engages per row when the row happens to start
- * 4-byte aligned -- true for every shipped mode (arena base is
- * AllocMem-aligned, all strides and tile byte-offsets are multiples of
- * 4), checked per row rather than assumed so arbitrary host-test
- * geometries and any future odd stride stay correct via the byte tail
- * loop, just slower. Reading framebuffer bytes through uint32_t* is
- * fine here: this is our own memory buffer, not wire-format data (the
- * "never cast structs onto buffers" style rule is about wire parsing --
- * endianness never matters for a hash that only ever compares against
- * itself on the same machine). */
+ * Reading framebuffer bytes through uint32_t* is fine here: this is our
+ * own memory buffer, not wire-format data (the "never cast structs onto
+ * buffers" style rule is about wire parsing -- endianness never matters
+ * for a hash that only ever compares against itself on the same
+ * machine). */
+static uint32_t hash_blocks(const uint8_t *row, size_t skip, uint16_t blocks,
+                            uint16_t h)
+{
+    uint32_t hval = TILE_HASH_SEED;
+    uint32_t sum = 0;
+
+    do {
+        const uint32_t *p = (const uint32_t *)(const void *)row;
+        uint16_t n = blocks;
+
+        do {
+            TILE_HASH_MIX8(hval, sum, p);
+        } while (--n);
+
+        hval = (hval ^ sum) * TILE_HASH_PRIME;
+        row = (const uint8_t *)p + skip;
+    } while (--h);
+    return hval + sum;
+}
+
+/* TILE_HASH_MIX over each row, plus one mixing multiply per row (issue
+ * #72), which also feeds the sum back into h so that a row's place in the
+ * tile counts. Rows that hash_blocks can't take -- right-edge tiles, and
+ * geometries no shipped mode has (their arena base, strides and tile
+ * offsets are all multiples of 4) -- go in smaller steps, just slower. */
 static uint32_t hash_tile(const uint8_t *fb, size_t stride,
                           size_t x_bytes, uint16_t y, size_t row_bytes,
                           uint16_t h)
 {
     uint32_t hval = TILE_HASH_SEED;
+    uint32_t sum = 0;
     const uint8_t *row = fb + (size_t)y * stride + x_bytes;
     uint16_t r;
 
+    if ((((uintptr_t)row | stride) & 3u) == 0 && (row_bytes & 31u) == 0) {
+        hval = hash_blocks(row, stride - row_bytes, (uint16_t)(row_bytes / 32), h);
+        return hval != TILE_HASH_UNKNOWN ? hval : 1u;
+    }
+
     for (r = 0; r < h; r++) {
         const uint8_t *p = row;
-        size_t n = row_bytes;
+        const uint8_t *end = row + row_bytes;
 
         if (((uintptr_t)p & 3u) == 0) {
-            const uint32_t *p32 = (const uint32_t *)(const void *)p;
-            for (; n >= 4; n -= 4)
-                TILE_HASH_MIX(hval, *p32++);
-            p = (const uint8_t *)p32;
+            for (; end - p >= 4; p += 4)
+                TILE_HASH_MIX(hval, sum, *(const uint32_t *)(const void *)p);
         }
-        for (; n > 0; n--)
-            TILE_HASH_MIX(hval, *p++);
+        while (p != end)
+            TILE_HASH_MIX(hval, sum, *p++);
 
-        hval *= TILE_HASH_PRIME;
+        hval = (hval ^ sum) * TILE_HASH_PRIME;
         row += stride;
     }
+    hval += sum;
     /* TILE_HASH_UNKNOWN means "no content recorded". */
     return hval != TILE_HASH_UNKNOWN ? hval : 1u;
 }
