@@ -250,6 +250,14 @@ static uint32_t g_tile_hashes[AMIRFB_TILE_HASH_MAX_TILES];
  * time-gated at all. */
 #define AMIRFB_TILE_HASH_INTERVAL_US 500000
 
+/* The same timeout while nothing else wants the CPU (amirfb_cpu_wanted)
+ * and a request is waiting on the scan. At 500ms a sweep of an idle
+ * 640x512 screen takes 5 seconds, so that is how late a CPU write no hook
+ * reported can be noticed; at 100ms it is about one. The scan then takes
+ * around a fifth of a 50MHz 68030, which is only acceptable because
+ * nobody else is asking for it. */
+#define AMIRFB_TILE_HASH_IDLE_INTERVAL_US 100000
+
 /* issue #66: tiles visited per tile_hash_scan_chunk() call in
  * serve_connection's loop -- bounds how long any single loop iteration
  * can be blocked hashing, so the connection stays responsive to client
@@ -265,8 +273,8 @@ static uint32_t g_tile_hashes[AMIRFB_TILE_HASH_MAX_TILES];
  * 800x600 sweep (475 tiles) completes in ~15 chunks instead of ~119 --
  * worst-case detection latency for LockBitMap CPU writes drops from
  * minute-class to seconds even on a fully idle connection (one chunk per
- * 500ms idle wakeup). Still not profile-tunable (see
- * TILE_HASH_TILE_SIZE's own note and docs/proposal.md's separate
+ * 500ms idle wakeup, or per 100ms on an idle machine). Still not
+ * profile-tunable (see TILE_HASH_TILE_SIZE's own note and docs/proposal.md's separate
  * emulated/real-hardware tuning profiles, issue #16); a fixed modest
  * chunk stays safe regardless of host speed. */
 #define AMIRFB_TILE_HASH_CHUNK_TILES 32
@@ -1274,6 +1282,26 @@ static int amirfb_rec_superseded(const dirty_rec *recs, size_t i, size_t n)
     return 0;
 }
 
+/* Whether another task at our priority or above is ready to run. Exec
+ * keeps TaskReady sorted by priority, so the first entry settles it. We
+ * are the running task and so not on the list, and a program waiting for
+ * input or I/O isn't either. Tasks below us, such as background number
+ * crunchers, don't count.
+ *
+ * Meant to be called straight after a wait: a CPU-bound task at our own
+ * priority has just had to give way to us, so it is on the list then. */
+static BOOL amirfb_cpu_wanted(void)
+{
+    struct Node *first;
+    BOOL wanted;
+
+    Disable();
+    first = SysBase->TaskReady.lh_Head;
+    wanted = first->ln_Succ && first->ln_Pri >= g_server_task->tc_Node.ln_Pri;
+    Enable();
+    return wanted;
+}
+
 /* Answers an outstanding request, if there is one and there is anything to
  * send: whatever the dirty queue points at that the client doesn't have,
  * plus whatever the next chunk of the tile scan finds. Each span is its
@@ -2026,6 +2054,7 @@ static int serve_connection(int fd)
     rfb_session_ops ops;
     uint8_t buf[256];
     long n;
+    BOOL cpu_wanted;
     /* Whatever mode is active right now (issue #29) -- read once here,
      * as a single read of the packed geometry (see amirfb_card.h) rather
      * than two separate global reads, and reused for BOTH cfg.width/height
@@ -2128,6 +2157,7 @@ static int serve_connection(int fd)
      * as it goes out, and nothing consults g_tile_hashes before then. */
     dirty_queue_init(&g_dirty_queue);
     c.tile_scan_cursor = 0;
+    cpu_wanted = TRUE;   /* until the first look */
 
     for (;;) {
         fd_set readfds;
@@ -2140,9 +2170,13 @@ static int serve_connection(int fd)
 
         /* This bounds how promptly we react when NEITHER the socket nor
          * the dirty signal has anything for us, which includes the next
-         * chunk of the tile-hash scan on an otherwise idle screen. */
+         * chunk of the tile-hash scan on an otherwise idle screen. The
+         * scan only runs while a request is waiting, so without one there
+         * is nothing to hurry for. */
         tv.tv_secs = 0;
-        tv.tv_micro = AMIRFB_TILE_HASH_INTERVAL_US;
+        tv.tv_micro = c.pending_request && !c.showing_splash && !cpu_wanted
+                          ? AMIRFB_TILE_HASH_IDLE_INTERVAL_US
+                          : AMIRFB_TILE_HASH_INTERVAL_US;
 
         /* issue #78: THE structural flush point -- every send path in
          * this file returns to this loop, so flushing here (before the
@@ -2164,6 +2198,7 @@ static int serve_connection(int fd)
         nready = WaitSelect(fd + 1, &readfds, NULL, NULL, &tv, &sigmask);
         if (nready < 0)
             break;
+        cpu_wanted = amirfb_cpu_wanted();
 
         if (FD_ISSET(fd, &readfds)) {
             n = recv(fd, (char *)buf, sizeof(buf), 0);
