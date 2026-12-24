@@ -48,6 +48,15 @@ int rfb_pixfmt_is_r5g6b5(const rfb_pixfmt *pf);
  * (true_colour == 0) are not supported and convert to 0. */
 uint32_t rfb_pixfmt_convert_pixel(uint16_t src_r5g6b5, const rfb_pixfmt *dst);
 
+/* The same conversion for many single pixels of one format: call
+ * rfb_pixfmt_prepare(dst) once, then rfb_pixfmt_convert_prepared() per
+ * pixel. rfb_pixfmt_convert_pixel compares every field of dst with the
+ * format its tables were built for on each call, which with real memory
+ * latency costs several times the conversion itself. Any other conversion
+ * to a different format in between needs a new prepare. */
+void rfb_pixfmt_prepare(const rfb_pixfmt *dst);
+uint32_t rfb_pixfmt_convert_prepared(uint16_t src_r5g6b5);
+
 /* Pack an already-converted pixel value into dst's wire bytes (bpp and
  * endianness). o must hold rfb_pixfmt_bytespp(dst) bytes. Split out from
  * rfb_pixfmt_convert_pixel so callers that already have a target-format

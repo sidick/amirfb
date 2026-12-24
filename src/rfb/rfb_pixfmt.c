@@ -116,15 +116,20 @@ static struct {
 
 static void rebuild_pixfmt_lut(const rfb_pixfmt *dst)
 {
+    /* Colour-map clients are unsupported and convert to 0. */
+    uint16_t red_max   = dst->true_colour ? dst->red_max : 0;
+    uint16_t green_max = dst->true_colour ? dst->green_max : 0;
+    uint16_t blue_max  = dst->true_colour ? dst->blue_max : 0;
     int i;
+
     for (i = 0; i < 32; i++)
-        g_pixfmt_lut.r[i] = (dst->red_max ? ((uint32_t)i * dst->red_max) / 31 : 0)
+        g_pixfmt_lut.r[i] = ((uint32_t)i * red_max / 31)
                             << dst->red_shift;
     for (i = 0; i < 64; i++)
-        g_pixfmt_lut.g[i] = (dst->green_max ? ((uint32_t)i * dst->green_max) / 63 : 0)
+        g_pixfmt_lut.g[i] = ((uint32_t)i * green_max / 63)
                             << dst->green_shift;
     for (i = 0; i < 32; i++)
-        g_pixfmt_lut.b[i] = (dst->blue_max ? ((uint32_t)i * dst->blue_max) / 31 : 0)
+        g_pixfmt_lut.b[i] = ((uint32_t)i * blue_max / 31)
                             << dst->blue_shift;
     g_pixfmt_lut.valid       = 1;
     g_pixfmt_lut.true_colour = dst->true_colour;
@@ -156,6 +161,16 @@ static uint32_t convert_pixel_nocheck(uint16_t src_r5g6b5)
     return g_pixfmt_lut.r[(src_r5g6b5 >> 11) & 0x1Fu] |
            g_pixfmt_lut.g[(src_r5g6b5 >> 5)  & 0x3Fu] |
            g_pixfmt_lut.b[ src_r5g6b5        & 0x1Fu];
+}
+
+void rfb_pixfmt_prepare(const rfb_pixfmt *dst)
+{
+    ensure_pixfmt_lut(dst);
+}
+
+uint32_t rfb_pixfmt_convert_prepared(uint16_t src_r5g6b5)
+{
+    return convert_pixel_nocheck(src_r5g6b5);
 }
 
 uint32_t rfb_pixfmt_convert_pixel(uint16_t src_r5g6b5, const rfb_pixfmt *dst)
