@@ -44,7 +44,7 @@ rather than left as silent gaps.
 |------|-----------------|
 | [Installation](Installation.md) | Requirements, the install script, what goes where, and the mandatory reboot |
 | [Getting Started](Getting-Started.md) | Booting onto AmiRFB and connecting your first VNC client |
-| [Configuration](Configuration.md) | The `PASSWORD` ToolType, the `MAXMEM` and `SAFEMODE` environment variables, screen modes, and what is deliberately not configurable |
+| [Configuration](Configuration.md) | The `PASSWORD`, `PORT` and `MAXMEM` ToolTypes, the `MAXMEM` and `SAFEMODE` environment variables, screen modes, and what is deliberately not configurable |
 | [Troubleshooting and FAQ](Troubleshooting-and-FAQ.md) | Recovery, known-benign warnings, client quirks, security notes, and current limitations |
 | [Building and Testing](Building-and-Testing.md) | Make targets, the portable RFB core, and notes for driver hackers |
 | [Changelog](Changelog.md) | Release history (none yet — 0.1 is in development) |

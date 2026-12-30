@@ -359,9 +359,19 @@ static ULONG amirfb_parse_kb(const char *s)
     for (; *s; s++) {
         if (*s < '0' || *s > '9')
             return 0;
-        v = v * 10 + (ULONG)(*s - '0');
+        if (v <= AMIRFB_ARENA_MAX_SIZE / 1024)   /* saturate, don't wrap */
+            v = v * 10 + (ULONG)(*s - '0');
     }
     return v;
+}
+
+/* KB budget -> arena size, clamped. Compares in KB so that a huge value
+ * can't wrap to a small one when multiplied out to bytes. */
+static ULONG amirfb_arena_size_from_kb(ULONG kb)
+{
+    if (kb < AMIRFB_ARENA_MIN_SIZE / 1024) return AMIRFB_ARENA_MIN_SIZE;
+    if (kb > AMIRFB_ARENA_MAX_SIZE / 1024) return AMIRFB_ARENA_MAX_SIZE;
+    return kb * 1024UL;
 }
 
 /* issue #12: bi->MemorySize sized from ENV:AmiRFB/MAXMEM (GetVar,
@@ -372,7 +382,10 @@ static ULONG amirfb_parse_kb(const char *s)
  * DOSBase itself if not already open -- FindCard runs before InitCard's
  * own DOSBase open, so it can't assume that's happened yet; leaves it
  * open on success (InitCard's own "if (!DOSBase)" check then just skips
- * re-opening, same global, same resident segment). */
+ * re-opening, same global, same resident segment).
+ *
+ * A MAXMEM= ToolType overrides this, but only later, in InitCard -- see
+ * amirfb_apply_maxmem_tooltype. */
 static ULONG amirfb_compute_arena_size(void)
 {
     char buf[16];
@@ -387,12 +400,8 @@ static ULONG amirfb_compute_arena_size(void)
         if (len > 0) {
             buf[len] = '\0';
             kb = amirfb_parse_kb(buf);
-            if (kb > 0) {
-                size = kb * 1024UL;
-                if (size < AMIRFB_ARENA_MIN_SIZE) size = AMIRFB_ARENA_MIN_SIZE;
-                if (size > AMIRFB_ARENA_MAX_SIZE) size = AMIRFB_ARENA_MAX_SIZE;
-                return size;
-            }
+            if (kb > 0)
+                return amirfb_arena_size_from_kb(kb);
         }
     }
 
@@ -434,6 +443,11 @@ static BOOL amirfb_safe_mode_requested(void)
                  (LONG)sizeof(buf), GVF_GLOBAL_ONLY) >= 0;
 }
 
+/* No ToolTypes parameter, although the current P96 docs pass them in a1:
+ * confirmed live and by disassembly (issue #105) that free P96's
+ * rtg.library 40.3945 never loads a1 before this call, so it holds an
+ * unrelated value there. 43.760 does pass them. InitCard gets valid
+ * ToolTypes on both, so anything ToolType-driven belongs there. */
 static BOOL FindCard(struct BoardInfo *bi __asm("a0"),
                      struct CardBase *base __asm("a6"))
 {
@@ -1655,11 +1669,65 @@ static void amirfb_parse_port_tooltype(STRPTR *toolTypes)
     }
 }
 
+/* MAXMEM=<KB> ToolType (issue #105): overrides the arena size FindCard
+ * chose from ENV:AmiRFB/MAXMEM or the default. FindCard can't read it
+ * itself (see the comment there), so replace its arena here. Safe because
+ * rtg.library (40.3945 and 43.760, by disassembly) only reads
+ * bi->MemoryBase/MemorySize after InitCard returns -- so this must run
+ * before InitCard itself uses either field. Absent or malformed values
+ * leave FindCard's arena alone. Returns FALSE only if no arena could be
+ * allocated at all. */
+static BOOL amirfb_apply_maxmem_tooltype(struct BoardInfo *bi,
+                                         STRPTR *toolTypes)
+{
+    static const char prefix[] = "MAXMEM=";
+    ULONG old_size = bi->MemorySize;
+    ULONG size, kb = 0;
+    APTR arena;
+    int i;
+
+    if (!toolTypes)
+        return TRUE;
+
+    for (i = 0; toolTypes[i]; i++) {
+        STRPTR tt = toolTypes[i];
+        int j;
+
+        for (j = 0; prefix[j]; j++) {
+            if (tt[j] != prefix[j])
+                break;
+        }
+        if (prefix[j] == '\0') {
+            kb = amirfb_parse_kb((const char *)tt + j);
+            break;
+        }
+    }
+    if (kb == 0)
+        return TRUE;
+
+    size = amirfb_arena_size_from_kb(kb);
+    if (size == old_size)
+        return TRUE;
+
+    /* Free first: the old and new arenas may not fit side by side. */
+    FreeMem(bi->MemoryBase, old_size);
+    arena = AllocMem(size, MEMF_FAST | MEMF_CLEAR);
+    if (!arena) {
+        KPrintF((CONST_STRPTR)"amirfb: InitCard: MAXMEM AllocMem(%ld) failed, "
+                "keeping %ld\n", (LONG)size, (LONG)old_size);
+        size = old_size;
+        arena = AllocMem(size, MEMF_FAST | MEMF_CLEAR);
+    }
+    bi->MemoryBase   = (UBYTE *)arena;
+    bi->MemoryIOBase = (UBYTE *)arena;
+    bi->MemorySize   = arena ? size : 0;
+    return arena != NULL;
+}
+
 /* ---- InitCard ------------------------------------------------------------
  * a1 = ToolTypes: a NULL-terminated STRPTR array (icon do_ToolTypes format;
- * confirmed against PiccoloSD64.card.asm's DACHACK scan loop). MAXMEM/
- * MAXDEPTH tooltype parsing is Phase 3 (issue #12); PASSWORD (issue #14)
- * is read here already since VNC Authentication landed first.
+ * confirmed against PiccoloSD64.card.asm's DACHACK scan loop). PASSWORD
+ * (issue #14), PORT (issue #66) and MAXMEM (issue #105) are read here.
  */
 static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
                      STRPTR *toolTypes __asm("a1"),
@@ -1673,6 +1741,11 @@ static BOOL InitCard(struct BoardInfo *bi __asm("a0"),
     (void)base;
 
     KPrintF((CONST_STRPTR)"amirfb: InitCard entry\n");
+
+    if (!amirfb_apply_maxmem_tooltype(bi, toolTypes))
+        return FALSE;
+    KPrintF((CONST_STRPTR)"amirfb: InitCard: arena %ld KB\n",
+            (LONG)(bi->MemorySize / 1024));
 
     /* rtg.library is our caller, so it's guaranteed to be on the Exec
      * library list right now -- FindName under Forbid rather than
