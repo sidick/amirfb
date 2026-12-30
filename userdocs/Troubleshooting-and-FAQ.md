@@ -33,7 +33,8 @@ boot straight onto the driver, install the shipped `ScreenMode.prefs`
 - **Is the TCP/IP stack up?** The server waits (retrying with a backoff)
   until `bsdsocket.library` is available, so it may simply not be
   listening yet — nothing needs restarting, it will appear on its own.
-- **Right port?** Always TCP 5900, display `:0`.
+- **Right port?** TCP 5900, display `:0`, unless you set a `PORT`
+  ToolType (see [Configuration](Configuration.md)).
 - **Another client connected?** Only one client is served at a time; a
   second connection waits until the first disconnects.
 

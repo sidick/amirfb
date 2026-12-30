@@ -127,7 +127,9 @@ extern UBYTE * volatile g_amirfb_active_fb;
  * -- ENVARC: itself is already a live assign that early, independent of
  * that later ENV:/RAM:ENV wiring) from the Shell, taking effect on the
  * next boot -- FindCard runs long before anything could hot-apply a
- * change. MAXDEPTH (also issue #12's original
+ * change. A valid MAXMEM= ToolType on the monitor icon (issue #105, same
+ * units and clamp) takes precedence; it is applied in InitCard, because
+ * FindCard isn't given ToolTypes on free P96. MAXDEPTH (also issue #12's original
  * scope) is NOT implemented: this driver has exactly one depth (R5G6B5)
  * today, so there is nothing yet for a depth cap to filter -- blocked on
  * #11 (8-bit CLUT) or a 24/32-bit increment existing first. */

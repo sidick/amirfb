@@ -5,7 +5,7 @@ You have installed the driver and rebooted
 
 ## Connect a VNC client
 
-The server listens on the standard VNC port, **TCP 5900**, on every
+By default the server listens on the standard VNC port, **TCP 5900**, on every
 interface, as soon as your TCP/IP stack is up. From any machine on the
 network:
 
